@@ -24,6 +24,12 @@ URL_RE = re.compile(r"^(rtp|udp)://[A-Za-z0-9.\-\[\]:]+:\d{1,5}/?$")
 BUSY_RETRIES = 3
 
 
+# FFmpeg notes that say nothing about a problem (the loopback input has no channel
+# layout tag; FFmpeg correctly assumes mono).
+HARMLESS_FFMPEG_LINES = ("Guessed Channel Layout", "Last message repeated")
+MAX_LOGGED_WARNINGS = 10      # per talkback session - keeps a noisy call from flooding the log
+
+
 def alsa_capture_device(instance: str) -> str:
     return f"plughw:Loopback,1,{PANEL_SUBSTREAM[instance]}"
 
@@ -34,9 +40,13 @@ def build_output_args(session: TalkbackSession, gain_db: float) -> list[str]:
         raise ProtectError(f"unexpected talkback URL {session.url!r}")
     codec = session.codec
     rate = session.sampling_rate or 24000
-    filters = ["highpass=f=120"]
+    # Float processing: a loud G1 microphone would otherwise clip inside the
+    # high-pass filter (16-bit) and sound distorted at the door. The limiter keeps
+    # peaks 1 dB below full scale, also after a volume boost.
+    filters = ["aformat=sample_fmts=flt", "highpass=f=120"]
     if gain_db:
         filters.append(f"volume={gain_db:+.1f}dB")
+    filters.append("alimiter=limit=0.89:level=false")
     common = ["-af", ",".join(filters), "-ac", "1"]
     if codec == "opus":
         if rate not in OPUS_RATES:          # e.g. 22050 -> nearest valid Opus rate
@@ -108,10 +118,18 @@ class Talkback:
 
     async def _pump_log(self, proc: asyncio.subprocess.Process) -> None:
         assert proc.stderr is not None
+        shown = 0
         async for line in proc.stderr:
             text = line.decode("utf-8", "replace").rstrip()
-            if text:
+            if not text:
+                continue
+            if any(p in text for p in HARMLESS_FFMPEG_LINES):
+                logger.debug("talkback ffmpeg: %s", text)
+            elif shown < MAX_LOGGED_WARNINGS:
+                shown += 1
                 logger.warning("talkback ffmpeg: %s", text)
+                if shown == MAX_LOGGED_WARNINGS:
+                    logger.warning("talkback ffmpeg: further messages of this session suppressed")
         rc = await proc.wait()
         if self._proc is proc and self.state == "active":
             if rc == 0:

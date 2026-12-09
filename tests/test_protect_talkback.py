@@ -173,7 +173,53 @@ def test_output_args_opus():
     args = build_output_args(TalkbackSession("rtp://10.0.0.5:7004", "opus", 24000), 3)
     assert args[-3:] == ["-f", "rtp", "rtp://10.0.0.5:7004"]
     assert "libopus" in args and "24000" in args
-    assert "volume=+3.0dB" in args[args.index("-af") + 1]
+    af = args[args.index("-af") + 1]
+    # float processing, then volume, then the limiter (no clipping with a loud panel mic)
+    assert af.index("aformat=sample_fmts=flt") < af.index("highpass") < af.index("volume=+3.0dB") \
+        < af.index("alimiter")
+
+
+def test_loud_panel_microphone_does_not_clip():
+    """A near-full-scale square wave (a G1 mic close to the mouth) through the real
+    talkback filter chain: no FFmpeg clipping warnings."""
+    import shutil
+    import subprocess
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg not installed")
+    args = build_output_args(TalkbackSession("rtp://127.0.0.1:9", "opus", 24000), 0)
+    af = args[args.index("-af") + 1]
+    loud = "aevalsrc=0.98*sgn(sin(2*PI*300*t)):s=8000"
+    r = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning", "-f", "lavfi",
+                        "-i", loud, "-t", "1", "-af", af, "-ac", "1", "-ar", "24000",
+                        "-c:a", "libopus", "-f", "null", "-"], capture_output=True, text=True)
+    assert r.returncode == 0
+    assert "clipping" not in r.stderr
+
+
+@pytest.mark.asyncio
+async def test_ffmpeg_log_noise_is_filtered(caplog):
+    tb = Talkback()
+
+    class Proc:
+        def __init__(self, lines):
+            self.stderr = self._gen(lines)
+
+        @staticmethod
+        async def _gen(lines):
+            for line in lines:
+                yield (line + "\n").encode()
+
+        async def wait(self):
+            return 0
+
+    lines = (["[aist#0:0/pcm_s16le @ 0x1] Guessed Channel Layout: mono",
+              "    Last message repeated 1 times"]
+             + [f"[x @ 0x2] problem {i}" for i in range(25)])
+    with caplog.at_level("DEBUG", logger="gira-bridge.talkback"):
+        await tb._pump_log(Proc(lines))
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert not any("Guessed" in w or "repeated" in w for w in warnings)
+    assert len(warnings) == 11 and "suppressed" in warnings[-1]
 
 
 def test_output_args_odd_opus_rate_and_aac():
