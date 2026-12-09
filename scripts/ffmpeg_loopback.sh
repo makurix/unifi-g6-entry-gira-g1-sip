@@ -18,7 +18,13 @@ AUDIO_OUT_FMT="${AUDIO_OUT_FMT:-alsa}"
 FEED_FILE="${GIRA_FEED_FILE:-/run/gira/feed.stats}"   # live fps/speed for the dashboard
 RTSP_TIMEOUT_US="${RTSP_TIMEOUT_US:-5000000}"   # stalled stream -> exit after 5 s
 
-load_config() { eval "$("$PY" "$APP_DIR/config_export.py")"; }
+# Fails (non-zero) if config_export.py fails: eval of its empty output would
+# otherwise silently run with the built-in defaults.
+load_config() {
+    local out
+    out="$("$PY" "$APP_DIR/config_export.py")" || return 1
+    eval "$out"
+}
 
 build_filter() {
     local crop_top="${VIDEO_CROP_TOP:-0.15}"
@@ -47,14 +53,18 @@ feed_reader() {
             frame=*) frame="${line#frame=}" ;;
             speed=*) speed="${line#speed=}" ;;
             progress=*)
-                now="${EPOCHREALTIME/./}"
-                if [ -n "$prev_t" ]; then
+                # microseconds; the separator follows LC_NUMERIC ("." or ",")
+                now="${EPOCHREALTIME//[.,]/}"
+                # no stats before the first frame: an early block with frame=0 would
+                # write fps=0.0 and the stream would look live without a picture
+                if [ -n "$prev_t" ] && [ "$frame" -gt 0 ] 2>/dev/null; then
                     dt=$(( now - prev_t ))
                     if [ "$dt" -gt 0 ]; then
                         fps10=$(( (frame - prev_f) * 10000000 / dt ))
                         printf 'fps=%d.%d\nspeed=%s\nframes=%s\n' "$((fps10 / 10))" "$((fps10 % 10))" \
                             "${speed// /}" "$frame" > "$FEED_FILE.tmp" && mv -f "$FEED_FILE.tmp" "$FEED_FILE"
-                        if [ "$fps10" -lt "$min10" ] && [ "${now:0:-6}" -ge "$warned" ]; then
+                        # not for the first interval with frames: it includes the stream start
+                        if [ "$prev_f" -gt 0 ] && [ "$fps10" -lt "$min10" ] && [ "${now:0:-6}" -ge "$warned" ]; then
                             echo "WARNING: video to the panels only $((fps10 / 10)).$((fps10 % 10)) fps (target ${VIDEO_FPS:-15}, speed ${speed// /}) - FFmpeg cannot keep up with the camera stream"
                             warned=$(( ${now:0:-6} + 30 ))
                         fi
@@ -67,9 +77,14 @@ feed_reader() {
 
 trap 'kill -TERM "$FFPID" 2>/dev/null; wait "$FFPID" 2>/dev/null; exit 0' TERM INT
 FFPID=""
+FEED_PID=""
 
 while true; do
-    load_config
+    if ! load_config; then
+        echo "ERROR: cannot read the configuration ($APP_DIR/config_export.py failed) - retrying in 10s"
+        sleep 10 & wait $!
+        continue
+    fi
     if [ -z "${UNIFI_RTSP_URL:-}" ]; then
         echo "Waiting for the RTSP URL to be configured in the web dashboard..."
         sleep 10 & wait $!
@@ -103,6 +118,7 @@ while true; do
     if [ -w "$(dirname "$FEED_FILE")" ]; then
         STATS_ARGS=(-stats_period 2 -progress pipe:3)
         exec 3> >(feed_reader)
+        FEED_PID=$!
     fi
     # Decoder threads. "low_delay" keeps the delay minimal but limits the HEVC decoder
     # to one CPU core - plenty for the low/medium stream. The high stream needs more
@@ -127,6 +143,17 @@ while true; do
     wait "$FFPID"
     rc=$?
     exec 3>&- 2>/dev/null
+    # The stats reader ends on EOF. Wait for it (bounded) so a late write of the old
+    # run cannot recreate the stats file after the next run has removed it.
+    if [ -n "$FEED_PID" ]; then
+        for _ in $(seq 20); do          # at most ~2 s
+            kill -0 "$FEED_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -0 "$FEED_PID" 2>/dev/null && kill "$FEED_PID" 2>/dev/null   # still hanging
+        wait "$FEED_PID" 2>/dev/null
+        FEED_PID=""
+    fi
     ran=$(( $(date +%s) - started ))
     delay=2
     [ "$ran" -lt 10 ] && delay=5     # failing immediately (camera/NVR down): don't hammer it

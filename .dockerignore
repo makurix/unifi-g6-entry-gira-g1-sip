@@ -13,3 +13,8 @@ LICENSE
 **/.pytest_cache/
 **/.ruff_cache/
 **/.DS_Store
+# local env files (secrets) never go into the image; app/config.env.example is still copied
+.env
+*.env
+**/.env
+**/*.env

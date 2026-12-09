@@ -31,6 +31,8 @@ logger = logging.getLogger("gira-bridge.protect")
 API_PREFIX = "/proxy/protect/integration"
 RECONNECT_MIN_SEC = 2.0
 RECONNECT_MAX_SEC = 30.0
+# only a connection that held this long resets the reconnect back-off
+STABLE_CONNECTION_SEC = 30.0
 
 
 class ProtectError(Exception):
@@ -54,8 +56,15 @@ def normalize_rtsp_url(url: str) -> str:
     decrypt SRTP, so use the plain RTSP variant rtsp://<host>:7447/<alias>."""
     url = (url or "").strip()
     parts = urlsplit(url)
-    if parts.scheme == "rtsps" and (parts.port in (None, 7441)):
-        netloc = f"{parts.hostname}:7447"
+    try:
+        port = parts.port
+    except ValueError:              # malformed port: leave the URL to FFmpeg's error message
+        return url
+    if parts.scheme == "rtsps" and (port in (None, 7441)):
+        host = parts.hostname or ""
+        if ":" in host:             # IPv6 literal: urlsplit strips the brackets
+            host = f"[{host}]"
+        netloc = f"{host}:7447"
         if parts.username:
             netloc = f"{parts.username}:{parts.password or ''}@{netloc}"
         return urlunsplit(("rtsp", netloc, parts.path, "", ""))
@@ -94,9 +103,18 @@ class ProtectClient:
             resp = await self._http.request(method, path, **kw)
         except httpx.HTTPError as e:
             raise ProtectError(f"Protect not reachable at {self.host}: {e}") from e
+        except Exception as e:
+            # e.g. RuntimeError when a config change closed this client mid-request,
+            # httpx.InvalidURL for odd ids; CancelledError is a BaseException and passes
+            raise ProtectError(f"Protect request {method} {path} failed: "
+                               f"{type(e).__name__}: {e}") from e
         if resp.status_code == 401:
             raise ProtectError("Protect rejected the API key (401)")
         return resp
+
+    @staticmethod
+    def _ok(resp: httpx.Response) -> bool:
+        return 200 <= resp.status_code < 300
 
     @staticmethod
     def _json(resp: httpx.Response, what: str):
@@ -113,7 +131,7 @@ class ProtectClient:
         resp = await self._request("GET", "/v1/cameras")
         if resp.status_code == 403:
             raise ProtectError("Protect denied access (403) - API key lacks Protect permission")
-        if resp.status_code != 200:
+        if not self._ok(resp):
             raise ProtectError(f"GET /v1/cameras -> HTTP {resp.status_code}")
         data = self._json(resp, "camera list")
         if not isinstance(data, list):
@@ -134,12 +152,12 @@ class ProtectClient:
         path = f"/v1/cameras/{camera_id}/rtsps-stream"
         resp = await self._request("GET", path)
         url = None
-        if resp.status_code == 200:
+        if self._ok(resp):
             data = self._json(resp, "rtsps-stream")
             url = data.get(quality) if isinstance(data, dict) else None
         if not url:
             resp = await self._request("POST", path, json={"qualities": [quality]})
-            if resp.status_code != 200:
+            if not self._ok(resp):
                 raise ProtectError(f"POST rtsps-stream -> HTTP {resp.status_code}")
             data = self._json(resp, "rtsps-stream")
             url = data.get(quality) if isinstance(data, dict) else None
@@ -151,14 +169,18 @@ class ProtectClient:
         resp = await self._request("POST", f"/v1/cameras/{camera_id}/talkback-session")
         if resp.status_code == 409:
             raise TalkbackBusy("another talkback session is running on the camera")
-        if resp.status_code != 200:
+        if not self._ok(resp):
             raise ProtectError(f"talkback-session -> HTTP {resp.status_code}: {resp.text[:200]}")
         d = self._json(resp, "talkback-session")
         if not isinstance(d, dict):
             raise ProtectError("talkback-session: unexpected answer format")
+        try:
+            rate = int(d.get("samplingRate") or 0)
+            bits = int(d.get("bitsPerSample") or 16)
+        except (TypeError, ValueError) as e:
+            raise ProtectError(f"talkback-session: bad audio format in answer: {e}") from None
         return TalkbackSession(url=str(d.get("url", "")), codec=str(d.get("codec", "")).lower(),
-                               sampling_rate=int(d.get("samplingRate") or 0),
-                               bits_per_sample=int(d.get("bitsPerSample") or 16))
+                               sampling_rate=rate, bits_per_sample=bits)
 
 
 RingCallback = Callable[[dict], Awaitable[None]]
@@ -197,8 +219,8 @@ class RingListener:
     def is_ring(self, msg: dict) -> bool:
         if msg.get("type") != "add":
             return False                 # "update" = end of an event, not a new ring
-        item = msg.get("item") or {}
-        if item.get("type") != "ring":
+        item = msg.get("item")
+        if not isinstance(item, dict) or item.get("type") != "ring":
             return False
         if self.camera_id and item.get("device") != self.camera_id:
             return False
@@ -210,16 +232,19 @@ class RingListener:
         return True
 
     async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
         delay = RECONNECT_MIN_SEC
         ssl_ctx = _insecure_ssl() if self.scheme == "wss" else None
         while True:
+            connected_at: float | None = None
+            error: Exception | None = None
             try:
                 async with ws_connect(self.url, additional_headers={"X-API-Key": self.api_key},
                                       ssl=ssl_ctx, proxy=None, open_timeout=10,
                                       ping_interval=20, ping_timeout=20) as ws:
+                    connected_at = loop.time()
                     self.connected = True
                     self.last_error = ""
-                    delay = RECONNECT_MIN_SEC
                     logger.info("Protect event stream connected (ring events live).")
                     async for raw in ws:
                         try:
@@ -233,14 +258,23 @@ class RingListener:
                                 await self.on_ring(msg["item"])
                             except Exception:
                                 logger.exception("ring callback failed")
+                self.last_error = "event stream closed by the console"
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                error = e
                 self.last_error = re.sub(r"\s+", " ", str(e))[:160] or type(e).__name__
-                if self.connected:
-                    logger.warning("Protect event stream lost: %s", self.last_error)
-                else:
-                    logger.debug("Protect event stream connect failed: %s", self.last_error)
+            # a console that accepts and drops at once must not be hammered every
+            # RECONNECT_MIN_SEC: only a connection that held for a while resets the back-off
+            if connected_at is not None and loop.time() - connected_at >= STABLE_CONNECTION_SEC:
+                delay = RECONNECT_MIN_SEC
+            if connected_at is None:
+                logger.debug("Protect event stream connect failed: %s", self.last_error)
+            elif error is None:
+                logger.info("Protect event stream closed by the console, reconnecting in %.3g s", delay)
+            else:
+                logger.warning("Protect event stream lost: %s (reconnecting in %.3g s)",
+                               self.last_error, delay)
             self.connected = False
             await asyncio.sleep(delay)
             delay = min(delay * 2, RECONNECT_MAX_SEC)

@@ -14,12 +14,14 @@ import re
 import shlex
 import socket
 import subprocess
+import tempfile
+import threading
 import time
 import xmlrpc.client
 from contextlib import asynccontextmanager
 from urllib.parse import quote
 
-from dotenv import dotenv_values, set_key
+from dotenv import dotenv_values
 from fastapi import BackgroundTasks, Depends, FastAPI, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
@@ -64,7 +66,7 @@ def read_feed_stats() -> dict | None:
         speed_f = float(speed.rstrip("x")) if speed.rstrip("x").replace(".", "", 1).isdigit() else None
     except (OSError, ValueError):
         return None
-    target = _to_int(cached_config.get("VIDEO_FPS"), 15)
+    target = _int_cfg("VIDEO_FPS", 15)
     # Only the delivered frame rate counts. FFmpeg's "speed" is an average since
     # start (incl. the RTSP connect time), so a live stream sits slightly below 1.0x.
     slow = fps < target * 0.8
@@ -94,6 +96,7 @@ call_lock = asyncio.Lock()
 cached_config: dict = {}
 last_ring_result: dict = {}
 _status_cache: tuple[float, dict] | None = None
+_status_gen = 0
 baresip_clients: dict[str, BaresipClient] = {}
 active_session: RingSession | None = None
 _bg_tasks: set[asyncio.Task] = set()
@@ -207,6 +210,14 @@ async def _close_panel_call(call_id: str) -> None:
         spawn(talkback.stop(call["instance"]))
 
 
+def on_baresip_disconnect(instance: str) -> None:
+    """baresip of that panel restarted or hangs up the connection: its calls are gone,
+    no CALL_CLOSED will come - end the panel sessions (and their talkback) now."""
+    for call_id, call in list(panel_calls.items()):
+        if call["instance"] == instance:
+            spawn(_close_panel_call(call_id))
+
+
 async def _limit_panel_call(instance: str, call_id: str, after: float, why: str) -> None:
     await asyncio.sleep(after)
     if call_id not in panel_calls:
@@ -272,7 +283,8 @@ async def require_same_origin(request: Request):
 async def lifespan(app: FastAPI):
     for name, key, port in (("g1", "BARESIP_1_CTRL", 4444), ("g2", "BARESIP_2_CTRL", 4445)):
         host, p = _hostport(cached_config.get(key, ""), port)
-        client = BaresipClient(name, host, p, on_event=on_baresip_event)
+        client = BaresipClient(name, host, p, on_event=on_baresip_event,
+                               on_disconnect=on_baresip_disconnect)
         client.start()
         baresip_clients[name] = client
     await apply_protect_config()
@@ -284,6 +296,7 @@ async def lifespan(app: FastAPI):
         await _hangup_all(list(baresip_clients.values()))
     for task in list(_bg_tasks):
         task.cancel()
+    panel_calls.clear()                 # stopping the ctrl clients must not start cleanups
     await talkback.stop()
     await _shutdown_protect()
     for client in baresip_clients.values():
@@ -308,8 +321,17 @@ async def _shutdown_protect():
         protect_client = None
 
 
+_protect_lock = asyncio.Lock()
+
+
 async def apply_protect_config():
-    """(Re)create the API client and the ring-event listener after a config change."""
+    """(Re)create the API client and the ring-event listener after a config change.
+    Serialised: two quick saves must not both create a listener (double ring events)."""
+    async with _protect_lock:
+        await _apply_protect_config()
+
+
+async def _apply_protect_config():
     global protect_client, ring_listener, _protect_sig
     sig = (cached_config.get("PROTECT_HOST"), cached_config.get("PROTECT_API_KEY"),
            cached_config.get("PROTECT_CAMERA_ID"))
@@ -350,14 +372,48 @@ app = FastAPI(title="UniFi to Gira G1 Bridge", version=VERSION, lifespan=lifespa
 # -------------------------------------------------------------------
 # Camera stream link: fetched from Protect and repaired automatically
 # -------------------------------------------------------------------
+_config_write_lock = threading.Lock()
+
+
+def _env_line(key: str, value: str) -> str:
+    return "{}='{}'".format(key, value.replace("\\", "\\\\").replace("'", "\\'"))
+
+
 def _store_config(values: dict[str, str]) -> None:
-    os.makedirs(os.path.dirname(CONFIG_FILE) or ".", exist_ok=True)
-    if not os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, "w"):
-            pass
-        os.chmod(CONFIG_FILE, 0o600)
-    for key, value in values.items():
-        set_key(CONFIG_FILE, key, value)
+    """Write all changed values in one go: a new file next to the old one, then an
+    atomic rename. The media processes reading the config at a restart never see a
+    half-written file, and two writers (dashboard, stream watchdog) cannot interleave.
+    Comments and unknown lines stay as they are."""
+    with _config_write_lock:
+        directory = os.path.dirname(CONFIG_FILE) or "."
+        os.makedirs(directory, exist_ok=True)
+        try:
+            with open(CONFIG_FILE) as f:
+                lines = f.read().splitlines()
+        except FileNotFoundError:
+            lines = []
+        written: set[str] = set()
+        out = []
+        for line in lines:
+            stripped = line.strip()
+            is_setting = "=" in stripped and not stripped.startswith("#")
+            key = stripped.split("=", 1)[0].strip() if is_setting else ""
+            if key in values:
+                out.append(_env_line(key, values[key]))       # every copy of the key
+                written.add(key)
+            else:
+                out.append(line)
+        out += [_env_line(k, v) for k, v in values.items() if k not in written]
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".config.env.")   # mode 0600
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write("\n".join(out) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, CONFIG_FILE)
+        except BaseException:
+            os.unlink(tmp)
+            raise
 
 
 async def refresh_stream_url() -> bool:
@@ -376,7 +432,7 @@ async def refresh_stream_url() -> bool:
     logger.warning("Protect handed out a new camera stream link - restarting the camera stream.")
     await asyncio.to_thread(_store_config, {"UNIFI_RTSP_URL": url})
     await asyncio.to_thread(load_config_to_cache)
-    await async_restart_services(["ffmpeg_loopback"])
+    await restart_when_idle(["ffmpeg_loopback"])   # a call may have started meanwhile
     return True
 
 
@@ -385,7 +441,7 @@ async def stream_watchdog():
     while True:
         await asyncio.sleep(STREAM_CHECK_INTERVAL)
         try:
-            if not _fresh(FEED_FILE) and not call_lock.locked():
+            if not _fresh(FEED_FILE) and not call_in_progress():
                 await refresh_stream_url()
         except Exception:
             logger.exception("stream watchdog failed")
@@ -446,15 +502,24 @@ async def _supervisorctl(*args: str, timeout: float = 15.0) -> tuple[int, str]:
         "supervisorctl", "-c", SUPERVISOR_CONF, *args,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     )
-    out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+        raise
     return proc.returncode, out.decode("utf-8", "replace")
 
 
 async def fetch_all_statuses() -> dict[str, str]:
     global _status_cache
-    now = time.monotonic()
-    if _status_cache and now - _status_cache[0] < STATUS_CACHE_TTL:
-        return _status_cache[1]
+    cache = _status_cache
+    if cache and time.monotonic() - cache[0] < STATUS_CACHE_TTL:
+        return cache[1]
+    gen = _status_gen
     try:
         statuses = await asyncio.to_thread(_supervisor_states_sync)
     except Exception as e:
@@ -464,9 +529,16 @@ async def fetch_all_statuses() -> dict[str, str]:
             statuses = parse_supervisor_status(out)
         except Exception as e2:
             logger.error("supervisor status failed: %s", e2)
-            statuses = {}
-    _status_cache = (now, statuses)
+            return {}                        # not cached: ask again next time
+    if gen == _status_gen:                   # no restart invalidated it meanwhile
+        _status_cache = (time.monotonic(), statuses)
     return statuses
+
+
+def _invalidate_status() -> None:
+    global _status_cache, _status_gen
+    _status_cache = None
+    _status_gen += 1
 
 
 def _compute_system_status(ffmpeg: str, g1: str, g2: str) -> str:
@@ -490,40 +562,43 @@ def call_in_progress() -> bool:
 
 
 IDLE_POLL_SEC = 1.0
+# the longest possible call: ring session at the highest dashboard limits, or a panel session
+MAX_RESTART_WAIT = max(session_time_limit(120, 600), PANEL_SESSION_MAX_SEC)
 _pending_restart: list[str] = []
 _restart_waiting = False
 
 
-async def restart_when_idle(services: list[str], max_wait: float = 900.0) -> None:
+async def restart_when_idle(services: list[str], max_wait: float = MAX_RESTART_WAIT) -> None:
     """Restart media processes only between calls - a restart ends a running call.
-    Several saves during one call end in one restart afterwards."""
+    Several saves during one call end in one restart afterwards; a save while that
+    restart runs is picked up right after it."""
     global _restart_waiting
     _pending_restart.extend(s for s in services if s not in _pending_restart)
     if _restart_waiting:
-        return                              # the waiting task takes these along
+        return                              # the running task takes these along
     _restart_waiting = True
     try:
-        waited = 0.0
-        if call_in_progress():
-            logger.info("Settings saved during a call - restarting %s after it.",
-                        " ".join(_pending_restart))
-        while call_in_progress() and waited < max_wait:
-            await asyncio.sleep(IDLE_POLL_SEC)
-            waited += IDLE_POLL_SEC
+        while _pending_restart:
+            waited = 0.0
+            if call_in_progress():
+                logger.info("Settings saved during a call - restarting %s after it.",
+                            " ".join(_pending_restart))
+            while call_in_progress() and waited < max_wait:
+                await asyncio.sleep(IDLE_POLL_SEC)
+                waited += IDLE_POLL_SEC
+            todo = list(_pending_restart)
+            _pending_restart.clear()
+            await async_restart_services(todo)
     finally:
         _restart_waiting = False
-    todo = list(_pending_restart)
-    _pending_restart.clear()
-    await async_restart_services(todo)
 
 
 async def async_restart_services(services: list[str]):
-    global _status_cache
     unknown = [s for s in services if s not in ALLOWED_SERVICES]
     if unknown:
         logger.error("Refusing to restart unknown services: %s", unknown)
         return
-    _status_cache = None
+    _invalidate_status()
     if "bridge" in services:
         # Restarting ourselves: supervisor kills this process, and asyncio would
         # take the supervisorctl child down with it. Run it fully detached.
@@ -540,7 +615,7 @@ async def async_restart_services(services: list[str]):
             logger.error("Restart of %s returned %s: %s", services, code, out.strip())
     except Exception as e:
         logger.error("Failed to restart services %s: %s", services, e)
-    _status_cache = None
+    _invalidate_status()
 
 
 # -------------------------------------------------------------------
@@ -579,7 +654,13 @@ def read_service_log(service_name: str, lines: int = 200,
             if ino == str(st.st_ino) and off.isdigit() and int(off) <= st.st_size:
                 with open(path, "rb") as f:
                     f.seek(int(off))
-                    text = f.read(LOG_TAIL_BYTES).decode("utf-8", "replace").rstrip("\n")
+                    data = f.read(LOG_TAIL_BYTES)
+                if len(data) == LOG_TAIL_BYTES and b"\n" in data:
+                    # more new log than one read: stop at a line end, the rest comes
+                    # with the next poll instead of being skipped
+                    data = data[:data.rindex(b"\n") + 1]
+                cursor = f"{st.st_ino}:{int(off) + len(data)}"
+                text = data.decode("utf-8", "replace").rstrip("\n")
                 return strip_ansi(text), cursor
         text = strip_ansi(_read_tail(path, lines))
         return (text or ("" if after_cursor else "No logs available.")), cursor
@@ -919,7 +1000,16 @@ async def logs_stream(request: Request):
                              headers={"Cache-Control": "no-cache"})
 
 
-HOST_RE = re.compile(r"^([A-Za-z0-9.\-]{1,253}|\[[0-9a-fA-F:]+\])(:\d{1,5})?$")
+HOST_RE = re.compile(r"^([A-Za-z0-9.\-]{1,253}|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?$")
+# sip:user@host[:port][;param=value...] - no whitespace, quotes or angle brackets
+SIP_RE = re.compile(r"^sip:[A-Za-z0-9._~%!$&*+=\-]+@([A-Za-z0-9.\-]{1,253}|\[[0-9a-fA-F:]+\])"
+                    r"(?::(\d{1,5}))?(;[A-Za-z0-9._\-]+(=[A-Za-z0-9._\-]+)?)*$")
+
+
+def valid_host(value: str) -> bool:
+    """Console address: host name or IP, optional port 1-65535."""
+    m = HOST_RE.match(value)
+    return bool(m) and (m.group(2) is None or 1 <= int(m.group(2)) <= 65535)
 
 
 class ConfigUpdate(BaseModel):
@@ -941,8 +1031,8 @@ class ConfigUpdate(BaseModel):
     @classmethod
     def validate_host(cls, v):
         v = v.strip()
-        if not HOST_RE.match(v):
-            raise ValueError("Console address: IP or hostname without http://")
+        if not valid_host(v):
+            raise ValueError("Console address: IP or hostname without http:// (port 1-65535)")
         return v
 
     @field_validator("PROTECT_API_KEY")
@@ -976,21 +1066,16 @@ class ConfigUpdate(BaseModel):
         v = v.strip()
         if not v and info.field_name == "G1_PANEL_2_SIP":
             return v                                   # second panel is optional
-        if not v.startswith("sip:") or "@" not in v or " " in v:
+        m = SIP_RE.match(v)
+        if not m or (m.group(2) is not None and not 1 <= int(m.group(2)) <= 65535):
             raise ValueError("Must be a valid SIP URI (e.g. sip:name@192.168.1.100)")
         return v
 
 
-def _to_int(raw: str, fallback: int) -> int:
-    raw = (raw or "").strip()
-    return int(raw) if raw.lstrip("-").isdigit() else fallback
-
-
-def _to_float(raw: str, fallback: float) -> float:
-    try:
-        return float((raw or "").replace(",", "."))
-    except ValueError:
-        return fallback
+def _number(raw: str) -> str:
+    """Form number as typed (decimal comma allowed). Invalid input is not replaced by a
+    default here - the model rejects it, so a typo never saves a value nobody chose."""
+    return (raw or "").strip().replace(",", ".")
 
 
 def _redirect(msg: str) -> RedirectResponse:
@@ -1025,13 +1110,13 @@ async def update_config(
             PROTECT_STREAM_QUALITY=PROTECT_STREAM_QUALITY,
             G1_PANEL_1_SIP=G1_PANEL_1_SIP,
             G1_PANEL_2_SIP=G1_PANEL_2_SIP,
-            CALL_DURATION_SEC=_to_int(CALL_DURATION_SEC, 30),
-            MAX_TALK_SEC=_to_int(MAX_TALK_SEC, 180),
+            CALL_DURATION_SEC=_number(CALL_DURATION_SEC),
+            MAX_TALK_SEC=_number(MAX_TALK_SEC),
             VIDEO_LAYOUT=VIDEO_LAYOUT,
-            VIDEO_CROP_TOP=_to_float(VIDEO_CROP_TOP, 0.15),
-            VIDEO_FPS=_to_int(VIDEO_FPS, 15),
+            VIDEO_CROP_TOP=_number(VIDEO_CROP_TOP),
+            VIDEO_FPS=_number(VIDEO_FPS),
             VIDEO_PROFILE=VIDEO_PROFILE,
-            TALKBACK_GAIN_DB=_to_float(TALKBACK_GAIN_DB, 0.0),
+            TALKBACK_GAIN_DB=_number(TALKBACK_GAIN_DB),
         )
     except Exception as e:
         err_msg = str(e).split("\n")[0][:80]
@@ -1122,7 +1207,7 @@ async def protect_cameras(host: str = Form(""), api_key: str = Form("")):
         raise HTTPException(status_code=400, detail="Enter the API key"
                             + (" for this console address" if cached_config.get("PROTECT_API_KEY")
                                else ""))
-    if not HOST_RE.match(host):
+    if not valid_host(host):
         raise HTTPException(status_code=400, detail="Invalid console address")
     client = ProtectClient(host, api_key, scheme=PROTECT_SCHEME)
     try:

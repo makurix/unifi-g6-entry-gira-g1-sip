@@ -1,7 +1,9 @@
 """Tests for the Protect API client, the ring event stream and talkback."""
 import asyncio
 import json
+import logging
 import os
+import re
 import socket
 import sys
 
@@ -10,6 +12,7 @@ import pytest
 from websockets.asyncio.server import serve
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
+import protect_api  # noqa: E402
 from protect_api import (  # noqa: E402
     ProtectClient,
     ProtectError,
@@ -105,12 +108,84 @@ class TestProtectClient:
             await c.list_cameras()
         await c.close()
 
+    @pytest.mark.asyncio
+    async def test_closed_client_gives_protect_error(self):
+        # a config change closed the client while a request was on its way
+        c = mock_protect(lambda r: httpx.Response(200, json=[]))
+        await c.close()
+        with pytest.raises(ProtectError, match="closed"):
+            await c.list_cameras()
+
+    @pytest.mark.asyncio
+    async def test_invalid_url_gives_protect_error(self):
+        c = mock_protect(lambda r: httpx.Response(200, json={}))
+        with pytest.raises(ProtectError, match="InvalidURL"):
+            await c.get_rtsp_url("bad\x00id")
+        await c.close()
+
+    @pytest.mark.asyncio
+    async def test_cancellation_is_not_turned_into_protect_error(self):
+        def h(req):
+            raise asyncio.CancelledError()
+        c = mock_protect(h)
+        with pytest.raises(asyncio.CancelledError):
+            await c.list_cameras()
+        await c.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [201, 203])
+    async def test_any_2xx_is_success(self, status):
+        def h(req):
+            path = req.url.path
+            if path.endswith("/cameras"):
+                return httpx.Response(status, json=[{"id": CAM, "name": "G6"}])
+            if path.endswith("/rtsps-stream"):
+                if req.method == "GET":
+                    return httpx.Response(status, json={"low": None})
+                return httpx.Response(status, json={"low": "rtsps://10.0.0.1:7441/N"})
+            return httpx.Response(status, json={"url": "rtp://10.0.0.5:7004", "codec": "opus",
+                                                "samplingRate": 24000})
+        c = mock_protect(h)
+        assert (await c.list_cameras())[0]["id"] == CAM
+        assert await c.get_rtsp_url(CAM) == "rtsp://10.0.0.1:7447/N"
+        assert (await c.create_talkback(CAM)).sampling_rate == 24000
+        await c.close()
+
+    @pytest.mark.asyncio
+    async def test_existing_stream_on_201_is_not_recreated(self):
+        methods = []
+
+        def h(req):
+            methods.append(req.method)
+            return httpx.Response(201, json={"low": "rtsps://10.0.0.1:7441/Old"})
+        c = mock_protect(h)
+        assert await c.get_rtsp_url(CAM) == "rtsp://10.0.0.1:7447/Old"
+        assert methods == ["GET"]
+        await c.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fmt", [{"samplingRate": "fast"}, {"samplingRate": [24000]},
+                                     {"samplingRate": 24000, "bitsPerSample": "x16"},
+                                     {"samplingRate": 24000, "bitsPerSample": {"b": 16}}])
+    async def test_talkback_bad_audio_format(self, fmt):
+        c = mock_protect(lambda r: httpx.Response(200, json={
+            "url": "rtp://10.0.0.5:7004", "codec": "opus", **fmt}))
+        with pytest.raises(ProtectError, match="audio format"):
+            await c.create_talkback(CAM)
+        await c.close()
+
 
 @pytest.mark.parametrize("src,expected", [
     ("rtsps://192.168.30.1:7441/AbC?enableSrtp", "rtsp://192.168.30.1:7447/AbC"),
     ("rtsps://192.168.30.1/AbC", "rtsp://192.168.30.1:7447/AbC"),
     ("rtsp://192.168.30.1:7447/AbC", "rtsp://192.168.30.1:7447/AbC"),
     ("rtsps://cam.local:8443/x", "rtsps://cam.local:8443/x"),
+    # IPv6 literals keep their brackets
+    ("rtsps://[fe80::1]:7441/AbC?enableSrtp", "rtsp://[fe80::1]:7447/AbC"),
+    ("rtsps://[::1]/x", "rtsp://[::1]:7447/x"),
+    ("rtsps://u:p@[2001:db8::5]:7441/x", "rtsp://u:p@[2001:db8::5]:7447/x"),
+    # malformed port: left alone instead of raising ValueError
+    ("rtsps://cam.local:abc/x", "rtsps://cam.local:abc/x"),
 ])
 def test_normalize_rtsp(src, expected):
     assert normalize_rtsp_url(src) == expected
@@ -131,8 +206,13 @@ class TestRingListener:
         assert not rl.is_ring(json.loads(ring_msg("e3", etype="motion")))
         assert not rl.is_ring(json.loads(ring_msg("e4", device="othercam")))
 
+    @pytest.mark.parametrize("item", ["ring", ["ring"], 5, None])
+    def test_filter_ignores_non_dict_item(self, item):
+        rl = RingListener("h", "k", CAM, on_ring=None)
+        assert not rl.is_ring({"type": "add", "item": item})
+
     @pytest.mark.asyncio
-    async def test_websocket_end_to_end_with_reconnect(self):
+    async def test_websocket_end_to_end_with_reconnect(self, monkeypatch):
         rings, headers = [], []
         conns = 0
 
@@ -145,7 +225,7 @@ class TestRingListener:
             if conns == 1:
                 await ws.close()            # simulate console restart
                 return
-            await asyncio.sleep(5)
+            await ws.wait_closed()          # until the listener stops
 
         async with serve(handler, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
@@ -153,8 +233,7 @@ class TestRingListener:
             async def on_ring(item):
                 rings.append(item["id"])
 
-            import protect_api
-            protect_api.RECONNECT_MIN_SEC = 0.1
+            monkeypatch.setattr(protect_api, "RECONNECT_MIN_SEC", 0.1)
             rl = RingListener(f"127.0.0.1:{port}", "secret", CAM, on_ring, scheme="ws")
             # RingListener builds .../proxy/protect/integration/v1/subscribe/events - any path is ok
             rl.start()
@@ -166,6 +245,46 @@ class TestRingListener:
             await rl.stop()
         assert rings == ["ev1", "ev2"]
         assert headers[0] == "secret"
+
+    @staticmethod
+    async def _accept_and_close(times, n):
+        """Console that accepts the event stream and closes it cleanly at once."""
+        async def handler(ws):
+            times.append(asyncio.get_running_loop().time())
+
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            rl = RingListener(f"127.0.0.1:{port}", "k", CAM, on_ring=None, scheme="ws")
+            rl.start()
+            for _ in range(200):
+                if len(times) >= n:
+                    break
+                await asyncio.sleep(0.01)
+            await rl.stop()
+        return rl
+
+    @pytest.mark.asyncio
+    async def test_clean_close_is_logged_and_backs_off(self, monkeypatch, caplog):
+        monkeypatch.setattr(protect_api, "RECONNECT_MIN_SEC", 0.02)
+        monkeypatch.setattr(protect_api, "RECONNECT_MAX_SEC", 0.16)
+        caplog.set_level(logging.INFO, logger="gira-bridge.protect")
+        times = []
+        rl = await self._accept_and_close(times, 5)
+        gaps = [b - a for a, b in zip(times, times[1:], strict=False)]
+        # 0.02, 0.04, 0.08, 0.16 s - not RECONNECT_MIN_SEC forever
+        assert len(gaps) >= 4 and gaps[3] >= 0.15, gaps
+        assert any("closed by the console" in r.getMessage() for r in caplog.records)
+        assert rl.last_error
+
+    @pytest.mark.asyncio
+    async def test_stable_connection_resets_backoff(self, monkeypatch, caplog):
+        monkeypatch.setattr(protect_api, "RECONNECT_MIN_SEC", 0.02)
+        monkeypatch.setattr(protect_api, "STABLE_CONNECTION_SEC", 0.0)   # every connection "held"
+        caplog.set_level(logging.INFO, logger="gira-bridge.protect")
+        await self._accept_and_close([], 4)
+        delays = [float(m.group(1)) for r in caplog.records
+                  if (m := re.search(r"reconnecting in ([\d.]+) s", r.getMessage()))]
+        assert len(delays) >= 3 and set(delays) == {0.02}
 
 
 # ------------------------------------------------------------------ talkback

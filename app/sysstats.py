@@ -11,6 +11,7 @@ from __future__ import annotations
 import glob
 import os
 import shutil
+import threading
 import time
 
 CLK_TCK = os.sysconf("SC_CLK_TCK")
@@ -48,7 +49,9 @@ def _meminfo() -> dict[str, int]:
     info = {}
     for line in _read("/proc/meminfo").splitlines():
         key, _, rest = line.partition(":")
-        info[key] = int(rest.split()[0])            # kB
+        parts = rest.split()
+        if parts and parts[0].isdigit():
+            info[key] = int(parts[0])               # kB
     return info
 
 
@@ -66,8 +69,9 @@ def _label(comm: str, cmdline: str) -> str | None:
     return None
 
 
-def _processes() -> dict[int, tuple[str, int, int]]:
-    """{pid: (label, cpu_ticks, rss_kb)} for the bridge's media processes."""
+def _processes() -> dict[tuple[int, int], tuple[str, int, int]]:
+    """{(pid, start time): (label, cpu_ticks, rss_kb)} for the bridge's media processes.
+    The start time tells a restarted process apart from an old one with the same pid."""
     procs = {}
     for stat_path in glob.glob("/proc/[0-9]*/stat"):
         pid = int(stat_path.split("/")[2])
@@ -80,8 +84,9 @@ def _processes() -> dict[int, tuple[str, int, int]]:
                 continue
             fields = stat[stat.rindex(")") + 2:].split()
             ticks = int(fields[11]) + int(fields[12])           # utime + stime
+            started = int(fields[19])                           # starttime
             rss_kb = int(_read(f"/proc/{pid}/statm").split()[1]) * PAGE_KB
-            procs[pid] = (label, ticks, rss_kb)
+            procs[(pid, started)] = (label, ticks, rss_kb)
         except (OSError, ValueError, IndexError):
             continue                                 # process ended while reading
     return procs
@@ -129,12 +134,18 @@ class SysStats:
         self.data_dir = data_dir
         self._t = 0.0
         self._cpu: dict[str, tuple[int, int]] = {}
-        self._procs: dict[int, tuple[str, int, int]] = {}
+        self._procs: dict[tuple[int, int], tuple[str, int, int]] = {}
         self._last: dict | None = None
         self._throttle = _throttle_path()
+        # the dashboard and the call-load watcher sample from different threads
+        self._lock = threading.Lock()
 
     def sample(self) -> dict | None:
         """Current load, or None if /proc is not readable (non-Linux test host)."""
+        with self._lock:
+            return self._sample()
+
+    def _sample(self) -> dict | None:
         now = time.monotonic()
         if self._last is not None and now - self._t < MIN_INTERVAL:
             return self._last
@@ -153,9 +164,10 @@ class SysStats:
         cores = [n for n in cpu if n != "cpu"]
         core_pcts = [p for p in (pct(n) for n in cores) if p is not None]
         proc_list = []
-        for pid, (label, ticks, rss_kb) in procs.items():
-            old = self._procs.get(pid)
-            share = round(100 * (ticks - old[1]) / CLK_TCK / dt, 1) if old and dt > 0 else None
+        for key, (label, ticks, rss_kb) in procs.items():
+            old = self._procs.get(key)
+            share = (round(max(0.0, 100 * (ticks - old[1]) / CLK_TCK / dt), 1)
+                     if old and dt > 0 else None)
             proc_list.append({"name": label, "cpu": share, "rss_mb": round(rss_kb / 1024)})
         proc_list.sort(key=lambda p: p["name"])
 

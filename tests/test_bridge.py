@@ -1,8 +1,10 @@
 """Tests for bridge.py."""
 import asyncio
 import os
+import subprocess
 import sys
 import tempfile
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1123,3 +1125,201 @@ async def test_failure_at_ring_start_never_leaves_a_session_behind():
 def test_web_app_has_a_shutdown_timeout():
     conf = open(os.path.join(os.path.dirname(wl.__file__), "..", "docker", "supervisord.conf")).read()
     assert "--timeout-graceful-shutdown" in conf
+
+
+# ---------------------------------------------------------------- external review, phase 2
+@pytest.mark.asyncio
+async def test_save_during_a_running_restart_is_not_lost():
+    done = []
+    gate = asyncio.Event()
+
+    async def slow_restart(services):
+        done.append(list(services))
+        if len(done) == 1:
+            await gate.wait()                     # supervisorctl still busy
+
+    with patch.object(wl, "async_restart_services", side_effect=slow_restart):
+        first = asyncio.create_task(wl.restart_when_idle(["baresip_g1", "baresip_g2"]))
+        await asyncio.sleep(0.01)
+        await wl.restart_when_idle(["ffmpeg_loopback"])     # saved while restarting
+        assert len(done) == 1                     # no second supervisorctl in parallel
+        gate.set()
+        await first
+    assert done == [["baresip_g1", "baresip_g2"], ["ffmpeg_loopback"]]
+    assert not wl._restart_waiting and not wl._pending_restart
+
+
+def test_restart_waits_out_the_longest_possible_call():
+    assert wl.MAX_RESTART_WAIT >= wl.session_time_limit(120, 600)
+    assert wl.MAX_RESTART_WAIT >= wl.PANEL_SESSION_MAX_SEC
+
+
+@pytest.mark.asyncio
+async def test_new_stream_link_during_a_call_restarts_ffmpeg_after_it():
+    wl.protect_client = FakeProtect("192.168.30.1", "k")
+    try:
+        with patch.object(wl, "async_restart_services", new=AsyncMock()) as rs, \
+             patch.object(wl, "IDLE_POLL_SEC", 0.01):
+            await wl.call_lock.acquire()
+            try:
+                task = asyncio.create_task(wl.refresh_stream_url())
+                await asyncio.sleep(0.05)
+                rs.assert_not_awaited()           # the call keeps its video
+            finally:
+                wl.call_lock.release()
+            assert await task is True
+        rs.assert_awaited_once_with(["ffmpeg_loopback"])
+    finally:
+        wl.protect_client = None
+
+
+@pytest.mark.asyncio
+async def test_supervisorctl_timeout_leaves_no_process(tmp_path, monkeypatch):
+    marker = f"gira-test-{os.getpid()}"
+    fake = tmp_path / "supervisorctl"
+    fake.write_text(f"#!/bin/sh\nexec {sys.executable} -c 'import time; time.sleep(30)' {marker}\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    with pytest.raises(TimeoutError):
+        await wl._supervisorctl("status", timeout=0.2)
+    left = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True).stdout
+    assert left == ""
+
+
+@pytest.mark.asyncio
+async def test_failed_status_is_not_cached():
+    wl._invalidate_status()
+    with patch.object(wl, "_supervisor_states_sync", side_effect=OSError("socket")), \
+         patch.object(wl, "_supervisorctl", new=AsyncMock(side_effect=OSError("no"))):
+        assert await wl.fetch_all_statuses() == {}
+    with patch.object(wl, "_supervisor_states_sync", return_value={"bridge": "active"}):
+        assert await wl.fetch_all_statuses() == {"bridge": "active"}   # asked again
+    wl._invalidate_status()
+
+
+@pytest.mark.asyncio
+async def test_status_fetched_before_a_restart_is_not_cached():
+    wl._invalidate_status()
+
+    def slow_states():
+        time.sleep(0.1)
+        return {"baresip_g1": "active"}
+
+    with patch.object(wl, "_supervisor_states_sync", side_effect=slow_states):
+        task = asyncio.create_task(wl.fetch_all_statuses())
+        await asyncio.sleep(0.02)
+        wl._invalidate_status()                  # a restart happened meanwhile
+        await task
+    assert wl._status_cache is None
+    wl._invalidate_status()
+
+
+@pytest.mark.asyncio
+async def test_protect_reconfiguration_runs_one_at_a_time():
+    running, overlap = [0], []
+
+    async def slow_apply():
+        running[0] += 1
+        overlap.append(running[0])
+        await asyncio.sleep(0.05)
+        running[0] -= 1
+
+    with patch.object(wl, "_apply_protect_config", side_effect=slow_apply):
+        await asyncio.gather(wl.apply_protect_config(), wl.apply_protect_config())
+    assert max(overlap) == 1
+
+
+@pytest.mark.asyncio
+async def test_baresip_disconnect_ends_its_panel_sessions(panel_env):
+    _, _, stop = panel_env
+    await wl.on_baresip_event("g1", _ev("CALL_INCOMING"))
+    await wl.on_baresip_event("g1", _ev("CALL_RTPESTAB", param="audio"))
+    await asyncio.sleep(0.01)
+    wl.talkback.panel = "g1"
+    wl.on_baresip_disconnect("g2")               # other panel: nothing happens
+    await settle()
+    assert wl.panel_calls
+    wl.on_baresip_disconnect("g1")
+    await settle()
+    assert not wl.panel_calls
+    stop.assert_awaited()
+
+
+class TestConfigFile:
+    def test_writes_all_values_atomically_and_keeps_comments(self):
+        with open(CONFIG, "w") as f:
+            f.write("# my notes\nVIDEO_FPS='15'\nOTHER=keep\nVIDEO_FPS='20'\n")
+        os.chmod(CONFIG, 0o644)
+        wl._store_config({"VIDEO_FPS": "10", "G1_PANEL_1_SIP": "sip:a@1.2.3.4"})
+        text = open(CONFIG).read()
+        assert text.startswith("# my notes\n") and "OTHER=keep" in text
+        assert text.count("VIDEO_FPS='10'") == 2 and "VIDEO_FPS='20'" not in text
+        assert "G1_PANEL_1_SIP='sip:a@1.2.3.4'" in text
+        assert os.stat(CONFIG).st_mode & 0o777 == 0o600      # the API key lives here
+        assert not [n for n in os.listdir(os.path.dirname(CONFIG)) if n.startswith(".config.env.")]
+
+    def test_values_survive_the_round_trip(self):
+        tricky = {"PROTECT_API_KEY": "a'b\\c", "UNIFI_RTSP_URL": "rtsp://h:7447/x?a=1&b=2"}
+        wl._store_config(tricky)
+        from dotenv import dotenv_values
+        got = dotenv_values(CONFIG)
+        assert {k: got[k] for k in tricky} == tricky
+
+
+class TestValidation:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field,value", [
+        ("PROTECT_HOST", "192.168.30.1:99999"), ("PROTECT_HOST", "console:0"),
+        ("CALL_DURATION_SEC", "abc"), ("MAX_TALK_SEC", "--5"), ("VIDEO_CROP_TOP", "xyz"),
+        ("G1_PANEL_1_SIP", "sip:a@1.2.3.4\tx"), ("G1_PANEL_1_SIP", "sip:a@1.2.3.4\nx=1"),
+        ("G1_PANEL_1_SIP", "sip:@1.2.3.4"), ("G1_PANEL_1_SIP", "sip:a@"),
+        ("G1_PANEL_2_SIP", "sip:b@1.2.3.4:70000"),
+    ])
+    async def test_invalid_input_is_rejected_not_replaced(self, client, field, value):
+        before = dict(wl.cached_config)
+        r = await client.post("/update-config", data=dict(FORM, **{field: value}),
+                              follow_redirects=False)
+        assert r.status_code == 303 and "Validation%20Failed" in r.headers["location"]
+        assert wl.cached_config == before
+
+    @pytest.mark.asyncio
+    async def test_decimal_comma_and_sip_parameters_are_fine(self, client):
+        with patch.object(wl, "async_restart_services", new=AsyncMock()):
+            r = await client.post("/update-config", data=dict(
+                FORM, VIDEO_CROP_TOP="0,2", G1_PANEL_1_SIP="sip:g1@192.168.1.21:5060;transport=tcp"),
+                follow_redirects=False)
+            await settle()
+        assert "Validation" not in r.headers["location"]
+        assert wl.cached_config["VIDEO_CROP_TOP"] == "0.20"
+
+    @pytest.mark.asyncio
+    async def test_camera_list_rejects_an_invalid_port(self, client):
+        r = await client.post("/api/protect/cameras", data={"host": "1.2.3.4:99999", "api_key": "abcdefgh1"})
+        assert r.status_code == 400
+
+
+def test_broken_fps_in_the_config_file_does_not_break_the_status():
+    wl.cached_config["VIDEO_FPS"] = "--5"
+    try:
+        with open(os.environ["GIRA_FEED_FILE"], "w") as f:
+            f.write("fps=15.0\nspeed=1.00x\nframes=30\n")
+        assert wl.read_feed_stats()["target"] == 15
+    finally:
+        wl.cached_config["VIDEO_FPS"] = "15"
+        os.remove(os.environ["GIRA_FEED_FILE"])
+
+
+def test_large_log_burst_is_delivered_completely():
+    path = os.path.join(LOGS, "baresip_g2.log")
+    with open(path, "w") as f:
+        f.write("start\n")
+    _, cur = wl.read_service_log("baresip_g2")
+    lines = [f"line {i:06d} " + "x" * 80 for i in range(6000)]       # ~550 KiB at once
+    with open(path, "a") as f:
+        f.write("\n".join(lines) + "\n")
+    got = []
+    for _ in range(5):
+        text, cur = wl.read_service_log("baresip_g2", after_cursor=cur)
+        if text:
+            got += text.split("\n")
+    assert got == lines                          # nothing skipped, nothing doubled

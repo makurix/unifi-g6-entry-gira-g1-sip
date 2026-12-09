@@ -47,6 +47,7 @@ def render_bridge(dirpath):
     conf = (tpl.replace("@SIP_PORT@", "15060").replace("@CTRL_PORT@", str(BRIDGE_CTRL))
                .replace("@VIDEO_DEV@", "/dev/null").replace("@MODULE_PATH@", MODULE_PATH)
                .replace("@INSTANCE@", "test").replace("@VIDEO_FPS@", "15")
+               .replace("@RTP_PORTS@", "10000-10099")
                .replace("@AUDIO_PLAYER@", "alsa,null")
                .replace("@VIDEO_SIZE@", "640x480").replace("@VIDEO_BITRATE@", "512000"))
     # hardware -> fakes

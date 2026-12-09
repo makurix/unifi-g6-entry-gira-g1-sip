@@ -4,8 +4,9 @@ module_path		@MODULE_PATH@
 # --- SIP -------------------------------------------------------------
 sip_listen		0.0.0.0:@SIP_PORT@
 sip_transports		udp,tcp
-# fixed RTP port range (audio + video) -> one firewall rule: UDP 10000-10199
-rtp_ports		10000-10199
+# fixed RTP port range (audio + video) -> one firewall rule: UDP 10000-10199.
+# Each instance gets its own half (g1 10000-10099, g2 10100-10199, set by start_baresip.sh).
+rtp_ports		@RTP_PORTS@
 # Early media (video while the G1 is still ringing) is handled automatically
 # by baresip as soon as the panel answers 183 with SDP.
 
