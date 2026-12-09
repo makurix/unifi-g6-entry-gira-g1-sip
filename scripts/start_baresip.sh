@@ -52,16 +52,17 @@ fi
 CONF_DIR="$DATA_DIR/baresip/$INSTANCE"
 mkdir -p "$CONF_DIR"
 
-# Dockerfile installs to /usr/local; search elsewhere only if it is not there.
-MODULE_PATH=/usr/local/lib/baresip/modules
-if [ ! -e "$MODULE_PATH/g711.so" ]; then
-    found=$(find /usr/local/lib /usr/lib -path '*/baresip/modules/g711.so' 2>/dev/null | head -n1)
-    if [ -n "$found" ]; then
-        MODULE_PATH=$(dirname "$found")
-    else
-        echo "WARNING: baresip modules (g711.so) not found - using $MODULE_PATH"
-    fi
+# Baresip modules: the Dockerfile installs them to /usr/local. Only the usual install
+# locations are checked - a search through all of /usr/lib takes far too long on big
+# systems. BARESIP_MODULE_PATH overrides it (tests, other installs).
+MODULE_PATH="${BARESIP_MODULE_PATH:-}"
+if [ -z "$MODULE_PATH" ]; then
+    MODULE_PATH=/usr/local/lib/baresip/modules
+    for dir in /usr/local/lib/baresip/modules /usr/lib/baresip/modules /usr/lib/*/baresip/modules; do
+        if [ -e "$dir/g711.so" ]; then MODULE_PATH="$dir"; break; fi
+    done
 fi
+[ -e "$MODULE_PATH/g711.so" ] || echo "WARNING: baresip modules (g711.so) not found in $MODULE_PATH"
 
 sed -e "s|@SIP_PORT@|$SIP_PORT|g" \
     -e "s|@CTRL_PORT@|$CTRL_PORT|g" \

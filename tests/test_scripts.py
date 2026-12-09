@@ -158,8 +158,10 @@ EXPECTED = {
 
 
 def run_baresip_sh(tmp_path, instance: str, py: str = sys.executable, rtsp_url: str = "",
-                   aplay: str = "exit 0"):
-    """start_baresip.sh with a stub baresip (records its arguments) and a stub aplay."""
+                   aplay: str = "exit 0", modules: bool = True):
+    """start_baresip.sh with a stub baresip (records its arguments), a stub aplay and a
+    module folder of its own - the test must not depend on a baresip installed on the
+    host (the CI runner has none)."""
     cfg = tmp_path / "config.env"
     cfg.write_text(f"UNIFI_RTSP_URL='{rtsp_url}'\nTALKBACK_ENABLED='true'\n"
                    "VIDEO_PROFILE='vga'\nVIDEO_FPS='15'\nLOCAL_SIP_USER='unifi_doorbell'\n")
@@ -167,9 +169,14 @@ def run_baresip_sh(tmp_path, instance: str, py: str = sys.executable, rtsp_url: 
     bindir.mkdir(exist_ok=True)
     _stub(bindir / "aplay", aplay)
     baresip = _stub(tmp_path / "baresip", f'echo "$@" > "{tmp_path}/baresip.args"')
+    moddir = tmp_path / "modules"
+    moddir.mkdir(exist_ok=True)
+    if modules:
+        (moddir / "g711.so").write_bytes(b"")
     env = {"PATH": f"{bindir}:{os.environ['PATH']}", "HOME": str(tmp_path),
            "APP_DIR": os.path.join(ROOT, "app"), "PY": py, "DATA_DIR": str(tmp_path / "data"),
-           "BARESIP_BIN": baresip, "GIRA_CONFIG_FILE": str(cfg)}
+           "BARESIP_BIN": baresip, "GIRA_CONFIG_FILE": str(cfg),
+           "BARESIP_MODULE_PATH": str(moddir)}
     t0 = time.monotonic()
     p = subprocess.run(["bash", BARESIP_SH, instance], env=env, capture_output=True,
                        text=True, timeout=30)
@@ -262,3 +269,15 @@ def test_dockerignore_excludes_env_files_but_not_the_example():
 
     assert not ignored("app") and not ignored("app/config.env.example")
     assert {".env", "*.env", "**/.env", "**/*.env"} <= set(patterns)
+
+
+def test_start_baresip_without_modules_warns_quickly(tmp_path):
+    p, took = run_baresip_sh(tmp_path, "g1", modules=False)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "WARNING: baresip modules (g711.so) not found" in p.stdout
+    assert took < 5, f"took {took:.1f}s"         # no search through the whole disk
+
+
+def test_module_path_is_found_without_searching_the_disk():
+    script = open(BARESIP_SH).read()
+    assert "find /" not in script
