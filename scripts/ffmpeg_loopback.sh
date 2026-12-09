@@ -25,12 +25,14 @@ build_filter() {
     local w="${VIDEO_W:-640}" h="${VIDEO_H:-480}"
     case "${VIDEO_LAYOUT:-portrait_face}" in
         portrait_full)
-            # whole portrait picture, centred with black bars left/right
-            echo "scale=-2:${h},pad=${w}:${h}:(ow-iw)/2:0:black" ;;
+            # whole picture, fitted in and centred with black bars
+            # (also works for a landscape camera: then the bars are at top and bottom)
+            echo "scale=${w}:${h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${w}:${h}:trunc((ow-iw)/4)*2:trunc((oh-ih)/4)*2:black" ;;
         *)
             # G6 Entry (portrait): band in the output aspect ratio at face height
-            # (4:3 for VGA/QVGA keeps more of the person than 16:9; crop clamps y)
-            echo "crop=iw:trunc(iw*${h}/${w}/2)*2:0:trunc(ih*${crop_top}/2)*2,scale=${w}:${h}" ;;
+            # (4:3 for VGA/QVGA keeps more of the person than 16:9). The min() keep the
+            # band inside the picture for any camera, also a landscape one.
+            echo "crop=w='trunc(min(iw,ih*${w}/${h})/2)*2':h='trunc(min(ih,iw*${h}/${w})/2)*2':x='trunc((iw-ow)/4)*2':y='trunc(min(ih-oh,ih*${crop_top})/2)*2',scale=${w}:${h}" ;;
     esac
 }
 
@@ -86,10 +88,12 @@ while true; do
     QUIET=(-nostats)
     if [ "${DEBUG_LOGGING:-false}" = "true" ]; then LOG_LEVEL="verbose"; QUIET=(); fi
 
+    # fps first: crop and scale then only work on the frames that are sent (a 30 fps
+    # camera stream at 15 fps output = half the scaling work).
     # No low-rate side output (e.g. a 0.5 fps preview) in this process: FFmpeg 7's
     # scheduler keeps all outputs in step, so it would release the panel video in
     # 2-second bursts. The dashboard grabs its preview from /dev/video98 instead.
-    GRAPH="[0:v]${VF},setsar=1,fps=${VIDEO_FPS:-15},split=2[v1][v2]"
+    GRAPH="[0:v]fps=${VIDEO_FPS:-15},${VF},setsar=1,split=2[v1][v2]"
 
     echo "Starting FFmpeg: ${PROTECT_STREAM_QUALITY:-medium} stream, layout=${VIDEO_LAYOUT:-portrait_face} ${VIDEO_W:-640}x${VIDEO_H:-480}@${VIDEO_FPS:-15} -> $VIDEO_OUT_G1 + $VIDEO_OUT_G2, audio -> $AUDIO_OUT"
     started=$(date +%s)

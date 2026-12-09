@@ -229,11 +229,35 @@ async def test_hooks_answered_and_finished():
     s = RingSession([Panel("g1", "sip:a@1", c1), Panel("g2", "sip:b@2", c2)], 2, 5,
                     settle_delay=0, on_answered=answered, on_finished=finished)
     feeder = asyncio.create_task(feed(s, [("g2", ev("CALL_ESTABLISHED")),
-                                          ("g2", ev("CALL_CLOSED"))], delay=0.05))
+                                          ("g2", ev("CALL_CLOSED"))], delay=0.2))
     r = await s.run()
     await feeder
     assert r.answered_by == "g2"
     assert calls == [("answered", "g2"), ("finished",)]
+
+
+@pytest.mark.asyncio
+async def test_talkback_still_starting_is_cancelled_when_the_call_ends():
+    """Hanging up must not wait for a slow Protect answer (talkback start)."""
+    calls = []
+
+    async def answered(inst):
+        await asyncio.sleep(5)            # Protect does not answer
+        calls.append(("answered", inst))
+
+    async def finished():
+        calls.append(("finished",))
+
+    s = RingSession([Panel("g1", "sip:a@1", FakeClient())], 2, 5,
+                    settle_delay=0, on_answered=answered, on_finished=finished)
+    feeder = asyncio.create_task(feed(s, [("g1", ev("CALL_ESTABLISHED")),
+                                          ("g1", ev("CALL_CLOSED"))], delay=0.05))
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    r = await s.run()
+    await feeder
+    assert r.outcome == "answered" and loop.time() - t0 < 1.0
+    assert calls == [("finished",)]
 
 
 @pytest.mark.asyncio
@@ -363,3 +387,121 @@ def test_safety_limit_never_cuts_a_full_session():
     ring, talk = 30, 180
     # every possible ring (re-rings restart the ring timeout) plus a full conversation
     assert session_time_limit(ring, talk) > MAX_RINGS * ring + talk
+
+
+# ---------------------------------------------------------------- call ids (external review)
+class IdClient(FakeClient):
+    """Answers 'dialdir' like baresip: 'call id: <id>'."""
+    _n = 0
+
+    def __init__(self, name, **kw):
+        super().__init__(**kw)
+        self.name, self.ids = name, []
+
+    async def command(self, cmd, params=""):
+        resp = await super().command(cmd, params)
+        if cmd == "dialdir" and resp["ok"]:
+            IdClient._n += 1
+            self.ids.append(f"{self.name}-{IdClient._n}")
+            resp = dict(resp, data=f"call uri: x\ncall id: {self.ids[-1]}\n")
+        return resp
+
+
+def evid(etype, cid, param=""):
+    return dict(ev(etype, param=param), id=cid)
+
+
+@pytest.mark.asyncio
+async def test_late_close_of_the_old_call_does_not_end_the_new_ring(monkeypatch):
+    import call_manager
+    monkeypatch.setattr(call_manager, "RING_AGAIN_MIN_SEC", 0.05)
+    monkeypatch.setattr(call_manager, "RING_AGAIN_SETTLE", 0.05)   # the old close comes later
+    c1 = IdClient("g1")
+    s = RingSession([Panel("g1", "sip:a@1", c1)], 0.8, 2, settle_delay=0)
+
+    async def visitor():
+        await asyncio.sleep(0.1)
+        s.push_event("g1", evid("CALL_RINGING", c1.ids[0]))
+        await asyncio.sleep(0.1)
+        assert s.ring_again()
+        await asyncio.sleep(0.2)                               # new call is dialled by now
+        s.push_event("g1", evid("CALL_CLOSED", c1.ids[0], "487 Request Terminated"))  # late, old call
+        await asyncio.sleep(0.1)
+        s.push_event("g1", evid("CALL_ESTABLISHED", c1.ids[1]))
+        await asyncio.sleep(0.1)
+        s.push_event("g1", evid("CALL_CLOSED", c1.ids[1], "bye"))
+
+    t = asyncio.create_task(visitor())
+    r = await s.run()
+    await t
+    assert r.outcome == "answered" and r.answered_by == "g1" and r.rings == 2
+
+
+@pytest.mark.asyncio
+async def test_answer_queued_before_ringing_again_wins():
+    c1 = IdClient("g1")
+    s = RingSession([Panel("g1", "sip:a@1", c1)], 2, 0.3, settle_delay=0)
+
+    async def visitor():
+        await asyncio.sleep(0.1)
+        s._last_dial = 0                                       # allow ringing again now
+        assert s.ring_again()                                  # the visitor rings again ...
+        s.push_event("g1", evid("CALL_ESTABLISHED", c1.ids[0]))   # ... as the panel answers
+
+    t = asyncio.create_task(visitor())
+    r = await s.run()
+    await t
+    assert r.outcome == "answered" and r.rings == 1
+    assert sum(1 for c in c1.commands if c[0] == "dialdir") == 1   # answered call kept
+
+
+@pytest.mark.asyncio
+async def test_no_ringing_again_while_hanging_up():
+    seen = []
+
+    async def finished():                    # runs while the session is hanging up
+        s._last_dial = 0
+        seen.append((s.state, s.ring_again()))
+
+    s = RingSession([Panel("g1", "sip:a@1", FakeClient())], 0.2, 1, settle_delay=0,
+                    on_finished=finished)
+    await s.run()
+    assert seen == [("closing", False)]
+    assert s.events.empty()                  # no re-ring left behind unread
+
+
+@pytest.mark.asyncio
+async def test_early_retry_does_not_ring_a_panel_after_the_other_answered(monkeypatch):
+    import call_manager
+    monkeypatch.setattr(call_manager, "EARLY_RETRY_DELAY", 0.2)
+    s, c1, c2 = make(ring=2, talk=0.3)
+    feeder = asyncio.create_task(feed(s, [
+        ("g1", ev("CALL_CLOSED", param="Unknown error -16")),   # g1 retry scheduled ...
+        ("g2", ev("CALL_ESTABLISHED")),                          # ... g2 answers meanwhile
+    ], delay=0.05))
+    r = await s.run()
+    await feeder
+    assert r.answered_by == "g2"
+    assert c1.commands.count(("dialdir", "sip:p1@10.0.0.1 audio=sendrecv video=sendonly")) == 1
+
+
+@pytest.mark.asyncio
+async def test_early_failure_is_retried_again_after_ringing_again(monkeypatch):
+    import call_manager
+    monkeypatch.setattr(call_manager, "RING_AGAIN_MIN_SEC", 0.05)
+    monkeypatch.setattr(call_manager, "RING_AGAIN_SETTLE", 0.01)
+    monkeypatch.setattr(call_manager, "EARLY_RETRY_DELAY", 0.01)
+    s, c1, _ = make(ring=0.6)
+
+    async def visitor():
+        await feed(s, [("g1", ev("CALL_CLOSED", param="Unknown error -16"))])
+        await asyncio.sleep(0.15)
+        assert s.ring_again()
+        await asyncio.sleep(0.1)
+        s.push_event("g1", ev("CALL_CLOSED", param="Unknown error -16"))
+
+    t = asyncio.create_task(visitor())
+    await s.run()
+    await t
+    # 1st dial, its retry, the re-ring dial and its retry
+    assert c1.commands.count(("dialdir", "sip:p1@10.0.0.1 audio=sendrecv video=sendonly")) == 4

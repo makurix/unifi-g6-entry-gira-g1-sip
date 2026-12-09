@@ -19,7 +19,6 @@ os.environ.update({
     "UNIFI_RTSP_URL": "rtsp://192.168.1.1:7447/teststream",
     "G1_PANEL_1_SIP": "sip:panel1@192.168.1.100",
     "G1_PANEL_2_SIP": "sip:panel2@192.168.1.101",
-    "CALLER_ID_NAME": "Test Door",
     "PROTECT_HOST": "192.168.30.1",
     "PROTECT_API_KEY": "abcdefgh12345",
     "PROTECT_CAMERA_ID": "aaaaaaaaaaaa",
@@ -99,11 +98,11 @@ class TestConfig:
     def test_config_export_is_shell_safe(self):
         import subprocess
         with open(CONFIG, "w") as f:
-            f.write("CALLER_ID_NAME='x; touch /tmp/pwned_gira'\n")
+            f.write("G1_PANEL_1_SIP='x; touch /tmp/pwned_gira'\n")
         out = subprocess.run([sys.executable, os.path.join(os.path.dirname(wl.__file__),
                               "config_export.py")], capture_output=True, text=True,
                              env=dict(os.environ)).stdout
-        res = subprocess.run(["bash", "-c", out + '\nprintf "%s" "$CALLER_ID_NAME"'],
+        res = subprocess.run(["bash", "-c", out + '\nprintf "%s" "$G1_PANEL_1_SIP"'],
                              capture_output=True, text=True)
         assert res.stdout == "x; touch /tmp/pwned_gira"
         assert not os.path.exists("/tmp/pwned_gira")
@@ -113,7 +112,7 @@ class TestConfigUpdateModel:
     def _valid(self, **kw):
         data = dict(PROTECT_HOST="192.168.30.1", PROTECT_API_KEY="abcdefgh12345",
                     PROTECT_CAMERA_ID="aaaaaaaaaaaa", G1_PANEL_1_SIP="sip:a@1.2.3.4",
-                    G1_PANEL_2_SIP="", CALLER_ID_NAME="Door", CALL_DURATION_SEC=30,
+                    G1_PANEL_2_SIP="", CALL_DURATION_SEC=30,
                     MAX_TALK_SEC=180, VIDEO_LAYOUT="portrait_face", VIDEO_CROP_TOP=0.15,
                     VIDEO_FPS=15, TALKBACK_GAIN_DB=0)
         data.update(kw)
@@ -132,9 +131,6 @@ class TestConfigUpdateModel:
         {"PROTECT_STREAM_QUALITY": "ultra"},
         {"VIDEO_LAYOUT": "landscape_legacy"},
         {"VIDEO_PROFILE": "wide"},
-        {"CALLER_ID_NAME": ""},
-        {"CALLER_ID_NAME": "x" * 41},
-        {"CALLER_ID_NAME": 'Bad"Name'},
         {"CALL_DURATION_SEC": 2},
         {"MAX_TALK_SEC": 5000},
         {"VIDEO_LAYOUT": "fisheye"},
@@ -384,7 +380,7 @@ class TestLogs:
 FORM = {"PROTECT_HOST": "192.168.30.1", "PROTECT_API_KEY": "abcdefgh12345",
         "PROTECT_CAMERA_ID": "aaaaaaaaaaaa", "PROTECT_STREAM_QUALITY": "medium",
         "G1_PANEL_1_SIP": "sip:p1@192.168.1.100", "G1_PANEL_2_SIP": "",
-        "CALLER_ID_NAME": "Test Door", "CALL_DURATION_SEC": "30", "MAX_TALK_SEC": "180",
+        "CALL_DURATION_SEC": "30", "MAX_TALK_SEC": "180",
         "VIDEO_LAYOUT": "portrait_face", "VIDEO_CROP_TOP": "0.15", "VIDEO_FPS": "15", "VIDEO_PROFILE": "vga",
         "TALKBACK_ENABLED": "true", "TALKBACK_GAIN_DB": "0"}
 
@@ -440,12 +436,13 @@ class TestEndpoints:
         assert wl.cached_config["G1_PANEL_1_SIP"] == "sip:p1@192.168.1.100"
         assert "G1_PANEL_1_SIP='sip:p1@192.168.1.100'" in open(CONFIG).read()
         # unchanged values are not rewritten
-        assert "CALLER_ID_NAME" not in open(CONFIG).read()
+        assert "MAX_TALK_SEC" not in open(CONFIG).read()
 
     @pytest.mark.asyncio
-    async def test_save_config_caller_name_restarts_only_baresip(self, client):
+    async def test_save_config_talkback_switch_restarts_only_baresip(self, client):
         with patch.object(wl, "async_restart_services", new=AsyncMock()) as rs:
-            await client.post("/update-config", data=dict(FORM, CALLER_ID_NAME="Haustuer"),
+            await client.post("/update-config", data={k: v for k, v in FORM.items()
+                                                      if k != "TALKBACK_ENABLED"},
                               follow_redirects=False)
             await settle()
         rs.assert_awaited_once_with(["baresip_g1", "baresip_g2"])
@@ -824,11 +821,11 @@ class TestProtectIntegration:
     def test_config_export_hides_api_key(self):
         import subprocess
         with open(CONFIG, "w") as f:
-            f.write("PROTECT_API_KEY='topsecret123'\nCALLER_ID_NAME='Door'\n")
+            f.write("PROTECT_API_KEY='topsecret123'\nG1_PANEL_1_SIP='sip:door@1.2.3.4'\n")
         out = subprocess.run([sys.executable, os.path.join(os.path.dirname(wl.__file__),
                               "config_export.py")], capture_output=True, text=True,
                              env=dict(os.environ)).stdout
-        assert "topsecret123" not in out and "CALLER_ID_NAME=Door" in out
+        assert "topsecret123" not in out and "G1_PANEL_1_SIP=sip:door@1.2.3.4" in out
 
 
 @pytest.mark.asyncio
@@ -977,10 +974,10 @@ async def test_settings_saved_during_a_call_restart_after_it(client):
          patch.object(wl, "IDLE_POLL_SEC", 0.01):
         await wl.call_lock.acquire()
         try:
-            r = await client.post("/update-config", data=dict(FORM, CALLER_ID_NAME="Tuer"),
+            r = await client.post("/update-config", data=dict(FORM, VIDEO_FPS="10"),
                                   follow_redirects=False)
             assert "after%20the%20running%20call" in r.headers["location"]
-            await client.post("/update-config", data=dict(FORM, CALLER_ID_NAME="Tuer",
+            await client.post("/update-config", data=dict(FORM, VIDEO_FPS="10",
                                                           VIDEO_PROFILE="qvga"),
                               follow_redirects=False)
             await asyncio.sleep(0.05)
@@ -989,7 +986,7 @@ async def test_settings_saved_during_a_call_restart_after_it(client):
             wl.call_lock.release()
         await asyncio.sleep(0.05)
         # two saves during the call -> one restart afterwards, covering both
-        rs.assert_awaited_once_with(["baresip_g1", "baresip_g2", "ffmpeg_loopback"])
+        rs.assert_awaited_once_with(["ffmpeg_loopback", "baresip_g1", "baresip_g2"])
 
 
 @pytest.mark.asyncio
@@ -1083,3 +1080,46 @@ async def test_hanging_ring_session_stops_talkback():
         wl.baresip_clients.clear()
     stop.assert_awaited()                    # never leave the door speaker streaming
     assert wl.last_ring_result["outcome"] == "error"
+
+
+# ---------------------------------------------------------------- external review, phase 1
+@pytest.mark.asyncio
+async def test_preview_rechecks_for_a_call_after_waiting_for_the_lock():
+    with open(os.environ["GIRA_FEED_FILE"], "w") as f:
+        f.write("fps=15.0\nspeed=1.00x\nframes=30\n")
+    wl._preview_cache.update(t=0.0, data=b"\xff\xd8old")
+    try:
+        with patch.object(wl.asyncio, "create_subprocess_exec") as spawn_proc:
+            async with wl._preview_lock:          # another dashboard is grabbing
+                waiter = asyncio.create_task(wl.grab_preview())
+                await asyncio.sleep(0.01)
+                await wl.call_lock.acquire()      # ... and a ring starts meanwhile
+            try:
+                assert await waiter == b"\xff\xd8old"
+            finally:
+                wl.call_lock.release()
+        spawn_proc.assert_not_called()            # never opens the camera during a call
+    finally:
+        wl._preview_cache.update(t=0.0, data=None)
+        os.remove(os.environ["GIRA_FEED_FILE"])
+
+
+@pytest.mark.asyncio
+async def test_failure_at_ring_start_never_leaves_a_session_behind():
+    fake = MagicMock(connected=True)
+    fake.name = "g1"
+    fake.command = AsyncMock(return_value={"ok": True})
+    wl.baresip_clients.update({"g1": fake})
+    wl.cached_config.update({"G1_PANEL_2_SIP": ""})
+    try:
+        with patch.object(wl, "stop_preview_grab", new=AsyncMock(side_effect=ProcessLookupError)):
+            await wl.trigger_sip_calls()
+    finally:
+        wl.baresip_clients.clear()
+    assert wl.active_session is None and not wl.call_lock.locked()
+    assert wl.last_ring_result["outcome"] == "error"
+
+
+def test_web_app_has_a_shutdown_timeout():
+    conf = open(os.path.join(os.path.dirname(wl.__file__), "..", "docker", "supervisord.conf")).read()
+    assert "--timeout-graceful-shutdown" in conf

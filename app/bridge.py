@@ -619,8 +619,8 @@ async def request_ring(source: str) -> str:
         if session is not None and session.ring_again():
             return "ringing again"
         state = session.state if session is not None else "starting"
-        logger.info("Ring from %s ignored (%s)", source,
-                    "conversation running" if state == "talking" else "the panels are ringing")
+        why = {"talking": "conversation running", "closing": "the call is just ending"}
+        logger.info("Ring from %s ignored (%s)", source, why.get(state, "the panels are ringing"))
         return "busy"
     now = time.monotonic()
     if now - last_ring_time < RING_MIN_INTERVAL:
@@ -656,11 +656,13 @@ async def trigger_sip_calls():
         session = RingSession(panels, ring_timeout, max_talk,
                               on_answered=_talkback_start, on_finished=talkback.stop,
                               with_video=with_video)
-        active_session = session
-        await stop_preview_grab()
         peak = {"cpu": 0.0, "core_max": 0.0, "temp_c": 0.0, "fps_min": None}
-        watcher = spawn(_watch_load(peak))
+        watcher = None
         try:
+            # everything that can fail sits inside try: active_session must never stay set
+            active_session = session
+            await stop_preview_grab()
+            watcher = spawn(_watch_load(peak))
             # safety net only: the session ends itself (ring timeout, re-rings, talk limit)
             result = await asyncio.wait_for(session.run(),
                                             timeout=session_time_limit(ring_timeout, max_talk))
@@ -684,7 +686,8 @@ async def trigger_sip_calls():
                                 "time": time.strftime("%Y-%m-%d %H:%M:%S")}
         finally:
             active_session = None
-            watcher.cancel()
+            if watcher is not None:
+                watcher.cancel()
         last_ring_result["peak"] = peak
     if stuck:
         # connected but not answering = hanging baresip -> only a restart helps
@@ -774,6 +777,11 @@ async def api_status():
     }
 
 
+def _camera_busy() -> bool:
+    """A call uses the camera device (or is about to open it)."""
+    return call_lock.locked() or active_session is not None or panel_session() is not None
+
+
 _preview_cache: dict = {"t": 0.0, "data": None}
 _preview_lock = asyncio.Lock()
 _preview_proc: asyncio.subprocess.Process | None = None
@@ -784,7 +792,10 @@ async def stop_preview_grab() -> None:
     could get 'device busy' when it opens the camera for a call."""
     proc = _preview_proc
     if proc is not None and proc.returncode is None:
-        proc.kill()
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass                            # ended by itself in the meantime
         await proc.wait()
 
 
@@ -807,13 +818,16 @@ async def grab_preview() -> bytes | None:
     """
     global _preview_proc
     cached = _preview_cache["data"]
-    if call_lock.locked() or active_session is not None or panel_session():
+    if _camera_busy():
         return cached                      # the camera device is busy: no new grab
     if cached and time.monotonic() - _preview_cache["t"] < PREVIEW_MAX_AGE:
         return cached
     async with _preview_lock:
-        if _preview_cache["data"] and time.monotonic() - _preview_cache["t"] < PREVIEW_MAX_AGE:
-            return _preview_cache["data"]
+        cached = _preview_cache["data"]
+        if _camera_busy():                 # a call may have started while we waited
+            return cached
+        if cached and time.monotonic() - _preview_cache["t"] < PREVIEW_MAX_AGE:
+            return cached
         try:
             proc = await asyncio.create_subprocess_exec(
                 *_preview_cmd(), stdout=asyncio.subprocess.PIPE,
@@ -823,10 +837,12 @@ async def grab_preview() -> bytes | None:
             return None
         _preview_proc = proc
         try:
+            if _camera_busy():             # a call started while FFmpeg was launched
+                await stop_preview_grab()
+                return cached
             out, err = await asyncio.wait_for(proc.communicate(), timeout=4)
         except TimeoutError:
-            proc.kill()
-            await proc.wait()
+            await stop_preview_grab()
             logger.debug("Preview grab timed out")
             return None
         finally:
@@ -913,7 +929,6 @@ class ConfigUpdate(BaseModel):
     PROTECT_STREAM_QUALITY: str = "medium"
     G1_PANEL_1_SIP: str
     G1_PANEL_2_SIP: str
-    CALLER_ID_NAME: str
     CALL_DURATION_SEC: int = Field(ge=5, le=120)
     MAX_TALK_SEC: int = Field(ge=30, le=600)
     VIDEO_LAYOUT: str
@@ -965,14 +980,6 @@ class ConfigUpdate(BaseModel):
             raise ValueError("Must be a valid SIP URI (e.g. sip:name@192.168.1.100)")
         return v
 
-    @field_validator("CALLER_ID_NAME")
-    @classmethod
-    def validate_caller_id(cls, v):
-        v = v.strip()
-        if not v or '"' in v or "\n" in v or "\r" in v or len(v) > 40:
-            raise ValueError("Caller name: 1-40 characters, no quotes")
-        return v
-
 
 def _to_int(raw: str, fallback: int) -> int:
     raw = (raw or "").strip()
@@ -998,7 +1005,6 @@ async def update_config(
     PROTECT_STREAM_QUALITY: str = Form("medium"),
     G1_PANEL_1_SIP: str = Form(""),
     G1_PANEL_2_SIP: str = Form(""),
-    CALLER_ID_NAME: str = Form(""),
     CALL_DURATION_SEC: str = Form("30"),
     MAX_TALK_SEC: str = Form("180"),
     VIDEO_LAYOUT: str = Form("portrait_face"),
@@ -1019,7 +1025,6 @@ async def update_config(
             PROTECT_STREAM_QUALITY=PROTECT_STREAM_QUALITY,
             G1_PANEL_1_SIP=G1_PANEL_1_SIP,
             G1_PANEL_2_SIP=G1_PANEL_2_SIP,
-            CALLER_ID_NAME=CALLER_ID_NAME,
             CALL_DURATION_SEC=_to_int(CALL_DURATION_SEC, 30),
             MAX_TALK_SEC=_to_int(MAX_TALK_SEC, 180),
             VIDEO_LAYOUT=VIDEO_LAYOUT,
@@ -1047,7 +1052,6 @@ async def update_config(
         "UNIFI_RTSP_URL": old.get("UNIFI_RTSP_URL", ""),
         "G1_PANEL_1_SIP": validated.G1_PANEL_1_SIP,
         "G1_PANEL_2_SIP": validated.G1_PANEL_2_SIP,
-        "CALLER_ID_NAME": validated.CALLER_ID_NAME,
         "CALL_DURATION_SEC": str(validated.CALL_DURATION_SEC),
         "MAX_TALK_SEC": str(validated.MAX_TALK_SEC),
         "VIDEO_LAYOUT": validated.VIDEO_LAYOUT,
@@ -1084,7 +1088,7 @@ async def update_config(
     if {"UNIFI_RTSP_URL", "VIDEO_LAYOUT", "VIDEO_CROP_TOP", "VIDEO_FPS", "VIDEO_PROFILE",
             "DEBUG_LOGGING"} & set(changed):
         restart.append("ffmpeg_loopback")
-    if {"CALLER_ID_NAME", "VIDEO_FPS", "VIDEO_PROFILE", "TALKBACK_ENABLED",
+    if {"VIDEO_FPS", "VIDEO_PROFILE", "TALKBACK_ENABLED",
             "DEBUG_LOGGING"} & set(changed):
         restart += ["baresip_g1", "baresip_g2"]
     if restart:

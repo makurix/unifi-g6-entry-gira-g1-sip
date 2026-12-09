@@ -17,8 +17,6 @@ case "$INSTANCE" in
 esac
 
 eval "$("$PY" "$APP_DIR/config_export.py")"
-CALLER_ID_NAME="${CALLER_ID_NAME:-Doorbell}"
-CALLER_ID_NAME="${CALLER_ID_NAME//\"/}"           # quotes would break the accounts file
 LOCAL_SIP_USER="${LOCAL_SIP_USER:-unifi_doorbell}"
 
 # Talkback channel: panel microphone -> ALSA loopback (FFmpeg forwards it to the door).
@@ -50,11 +48,13 @@ sed -e "s|@SIP_PORT@|$SIP_PORT|g" \
     -e "s|@AUDIO_PLAYER@|$AUDIO_PLAYER|g" \
     "$APP_DIR/baresip.conf.template" > "$CONF_DIR/config"
 
+# "Doorbell": display name in the SIP From header (the G1 shows its own name for the
+#   door station, so it is fixed). Must stand before the <...>, baresip knows no parameter for it.
 # answermode=auto: the G1 "show video" button calls us -> answer automatically
 # audio_codecs/video_codecs: offer only what the G1 uses (it requires G.711 u-law and
 # H.264) - otherwise baresip also offers PCMA and H.265
 cat > "$CONF_DIR/accounts" <<ACC
-<sip:${LOCAL_SIP_USER}@127.0.0.1>;regint=0;pubint=0;answermode=auto;audio_codecs=PCMU/8000/1;video_codecs=H264;displayName="${CALLER_ID_NAME}"
+"Doorbell" <sip:${LOCAL_SIP_USER}@127.0.0.1>;regint=0;pubint=0;answermode=auto;audio_codecs=PCMU/8000/1;video_codecs=H264
 ACC
 
 # Give FFmpeg a moment to feed the loopback device before opening it

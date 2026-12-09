@@ -14,7 +14,6 @@ DEFAULTS = {
     "UNIFI_RTSP_URL": "",             # managed by the app: stream link fetched from Protect
     "G1_PANEL_1_SIP": "",
     "G1_PANEL_2_SIP": "",
-    "CALLER_ID_NAME": "Doorbell",
     "LOCAL_SIP_USER": "unifi_doorbell",
     "CALL_DURATION_SEC": "30",        # ring timeout if nobody answers
     "MAX_TALK_SEC": "180",            # max call length after answering

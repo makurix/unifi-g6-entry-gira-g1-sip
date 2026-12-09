@@ -351,3 +351,65 @@ async def test_test_tone_does_not_end_a_call_that_took_the_speaker():
     assert tb.state == "active" and tb.panel == "g2"
     await tb.stop()
     sock.close()
+
+
+class SlowProtect:
+    """Protect taking its time to open the talkback session."""
+    configured = True
+
+    def __init__(self, url, delay=1.0, fail=False):
+        self.url, self.delay, self.fail = url, delay, fail
+
+    async def create_talkback(self, cam):
+        await asyncio.sleep(self.delay)
+        if self.fail:
+            raise ProtectError("talkback-session -> HTTP 500")
+        return TalkbackSession(self.url, "opus", 24000)
+
+
+@pytest.mark.asyncio
+async def test_hanging_up_does_not_wait_for_a_slow_protect():
+    tb = Talkback()
+    start = asyncio.create_task(tb.start("g1", SlowProtect("rtp://127.0.0.1:9", 1.0), CAM))
+    await asyncio.sleep(0.05)
+    assert tb.state == "starting" and tb.panel == "g1"
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    await tb.stop()                          # the panel hangs up
+    assert loop.time() - t0 < 0.2            # not blocked by the Protect request
+    assert tb.state == "idle" and tb.panel is None
+    assert await start is False              # the late answer starts nothing
+    assert tb._proc is None and tb.state == "idle"
+
+
+@pytest.mark.asyncio
+async def test_failed_start_releases_the_panel():
+    tb = Talkback()
+    assert await tb.start("g2", SlowProtect("rtp://127.0.0.1:9", 0.01, fail=True), CAM) is False
+    assert tb.state == "error" and tb.panel is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_start_leaves_talkback_idle():
+    tb = Talkback()
+    start = asyncio.create_task(tb.start("g1", SlowProtect("rtp://127.0.0.1:9", 5), CAM))
+    await asyncio.sleep(0.05)
+    start.cancel()                           # the ring session ended meanwhile
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    assert tb.state == "idle" and tb.panel is None
+
+
+@pytest.mark.asyncio
+async def test_finished_test_tone_releases_the_panel():
+    sock = _udp_listener()
+    tb = Talkback()
+    client = FakeTalkbackClient(f"rtp://127.0.0.1:{sock.getsockname()[1]}")
+    assert await tb.start("g1", client, CAM, 0.0, input_args=[
+        "-f", "lavfi", "-t", "0.2", "-i", "sine=frequency=500:sample_rate=8000"])
+    for _ in range(40):
+        await asyncio.sleep(0.05)
+        if tb.state == "idle":
+            break
+    sock.close()
+    assert tb.state == "idle" and tb.panel is None

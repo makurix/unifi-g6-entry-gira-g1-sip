@@ -300,11 +300,6 @@ select.form-input option { background: #1c1c1e; color: var(--text); }
                             class="form-input" placeholder="sip:g1@192.168.1.22" spellcheck="false" pattern="sip:[^\s@]+@[^\s]+">
                     </div>
                 </div>
-                <div class="form-group">
-                    <label class="form-label" for="cid">Caller name on the panel</label>
-                    <input id="cid" type="text" name="CALLER_ID_NAME" value="{{ config.CALLER_ID_NAME }}" required maxlength="40"
-                        class="form-input" placeholder="Doorbell">
-                </div>
             </div>
 
             <div class="section">
@@ -434,6 +429,7 @@ select.form-input option { background: #1c1c1e; color: var(--text); }
                   (d.last_ring.rings > 1 ? ` · rung ${d.last_ring.rings}×` : '');
         }
         if (c.state === 'starting' || c.state === 'ringing') { cls = 'call-ringing'; title = 'Ringing…'; sub = 'Waiting for a panel to answer'; }
+        if (c.state === 'closing') { cls = 'call-ringing'; title = 'Hanging up…'; }
         if (c.state === 'talking') {
             cls = 'call-talking'; title = 'In call'; sub = 'Answered on ' + panelName(c.answered_by);
             if (d.talkback && d.talkback.state === 'active') sub += ' · talking to the door';

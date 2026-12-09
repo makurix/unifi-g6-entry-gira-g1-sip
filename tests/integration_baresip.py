@@ -12,6 +12,7 @@ Run:  python tests/integration_baresip.py      (needs baresip with
 """
 import asyncio
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -57,9 +58,17 @@ def render_bridge(dirpath):
                 .replace("module\t\t\tv4l2.so", "module\t\t\tfakevideo.so"))
     assert "fakevideo,nil" in conf and "aufile," in conf, "template replacement failed"
     open(os.path.join(dirpath, "config"), "w").write(conf)
-    open(os.path.join(dirpath, "accounts"), "w").write(
-        '<sip:unifi_doorbell@127.0.0.1>;regint=0;pubint=0;answermode=auto;'
-        'audio_codecs=PCMU/8000/1;video_codecs=H264;displayName="Doorbell"\n')
+    open(os.path.join(dirpath, "accounts"), "w").write(accounts_line() + "\n")
+
+
+def accounts_line() -> str:
+    """The account line exactly as scripts/start_baresip.sh writes it."""
+    script = open(os.path.join(HERE, "..", "scripts", "start_baresip.sh")).read()
+    m = re.search(r"<<ACC\n(.*?)\nACC\n", script, re.S)
+    assert m, "accounts heredoc not found in start_baresip.sh"
+    line = m.group(1).replace("${LOCAL_SIP_USER}", "unifi_doorbell")
+    assert "${" not in line, f"unrendered variable in {line!r}"
+    return line
 
 
 def render_panel(dirpath):
@@ -172,10 +181,13 @@ async def ring_again_scenario():
     await bridge.stop()
     await panel.client.stop()
     incoming = panel.events.count("CALL_INCOMING")
+    # baresip's answer to "dialdir" names the call: the first call must be known as
+    # finished, so its late events can never be mistaken for the new call's
+    tracked = len(s._old_ids)
     print(f"[ring again] outcome={result.outcome} rings={result.rings} elapsed={elapsed:.1f}s "
-          f"panel incoming calls={incoming}")
+          f"panel incoming calls={incoming} call ids tracked={tracked}")
     return (pressed.result() and result.outcome == "timeout" and result.rings == 2
-            and incoming == 2 and elapsed >= 8.4)
+            and incoming == 2 and elapsed >= 8.4 and tracked >= 1)
 
 
 def touch_feed(path):
@@ -477,7 +489,10 @@ async def main():
         print(f"[check] {label}: {'OK' if not offered else 'STILL OFFERED'}")
         if offered:
             failures.append(label)
-    for needle, text, label in (("H264", plog_text, "panel negotiated H264"),
+    # display name: baresip only takes it from '"Name" <sip:...>' (seen in the INVITE's From)
+    for needle, text, label in (('From: "Doorbell" <sip:unifi_doorbell@', plog_text,
+                                 "bridge sends its display name"),
+                                ("H264", plog_text, "panel negotiated H264"),
                                 ("PCMU", plog_text, "panel negotiated PCMU"),
                                 ("rtp_timeout" if False else "Enable RTP timeout", blog_text,
                                  "bridge armed RTP timeout")):

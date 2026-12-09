@@ -67,6 +67,7 @@ class Talkback:
         self._proc: asyncio.subprocess.Process | None = None
         self._log_task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
+        self._gen = 0                  # +1 on every start/stop: a stale start gives up
 
     async def _create_session(self, client: ProtectClient, camera_id: str) -> TalkbackSession:
         for attempt in range(BUSY_RETRIES):
@@ -82,39 +83,54 @@ class Talkback:
     async def start(self, instance: str, client: ProtectClient | None, camera_id: str,
                     gain_db: float = 0.0, input_args: list[str] | None = None) -> bool:
         """Open a talkback session and start streaming. input_args overrides the
-        ALSA input (tests / test tone)."""
+        ALSA input (tests / test tone).
+
+        The Protect request (up to ~17 s when the camera is busy or slow) runs without
+        holding the lock, so hanging up never waits for it: a stop() in the meantime
+        bumps the generation and this start then gives up instead of streaming."""
         async with self._lock:
             await self._stop_locked()
             if client is None or not client.configured or not camera_id:
                 self.state = "off"
                 return False
+            self._gen += 1
+            gen = self._gen
             self.state, self.panel = "starting", instance
-            t0 = time.monotonic()
-            try:
-                session = await self._create_session(client, camera_id)
-                out = build_output_args(session, gain_db)
-            except ProtectError as e:
-                self.state, self.last_error = "error", str(e)
-                logger.error("Talkback not started: %s", e)
+        t0 = time.monotonic()
+        try:
+            session = await self._create_session(client, camera_id)
+            out = build_output_args(session, gain_db)
+        except ProtectError as e:
+            if gen == self._gen:
+                self.state, self.last_error, self.panel = "error", str(e), None
+            logger.error("Talkback not started: %s", e)
+            return False
+        except asyncio.CancelledError:
+            if gen == self._gen:               # the call ended while Protect was asked
+                self.state, self.panel = "idle", None
+            raise
+        inp = input_args or ["-f", "alsa", "-sample_rate", "8000", "-channels", "1",
+                             "-thread_queue_size", "64", "-i", alsa_capture_device(instance)]
+        cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning",
+               "-fflags", "nobuffer", "-flags", "low_delay", *inp, *out]
+        async with self._lock:
+            if gen != self._gen:               # stopped or replaced meanwhile
+                logger.info("Talkback start for %s dropped: the call ended meanwhile.", instance)
                 return False
-            inp = input_args or ["-f", "alsa", "-sample_rate", "8000", "-channels", "1",
-                                 "-thread_queue_size", "64", "-i", alsa_capture_device(instance)]
-            cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning",
-                   "-fflags", "nobuffer", "-flags", "low_delay", *inp, *out]
             try:
                 self._proc = await asyncio.create_subprocess_exec(
                     *cmd, stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
             except OSError as e:
-                self.state, self.last_error = "error", f"ffmpeg: {e}"
+                self.state, self.last_error, self.panel = "error", f"ffmpeg: {e}", None
                 logger.error("Talkback ffmpeg failed to start: %s", e)
                 return False
             self._log_task = asyncio.create_task(self._pump_log(self._proc))
             self.state, self.last_error = "active", ""
-            logger.info("Talkback %s -> door speaker (%s %d Hz, %s) started in %d ms",
-                        instance, session.codec, session.sampling_rate, session.url,
-                        int((time.monotonic() - t0) * 1000))
-            return True
+        logger.info("Talkback %s -> door speaker (%s %d Hz, %s) started in %d ms",
+                    instance, session.codec, session.sampling_rate, session.url,
+                    int((time.monotonic() - t0) * 1000))
+        return True
 
     async def _pump_log(self, proc: asyncio.subprocess.Process) -> None:
         assert proc.stderr is not None
@@ -132,6 +148,7 @@ class Talkback:
                     logger.warning("talkback ffmpeg: further messages of this session suppressed")
         rc = await proc.wait()
         if self._proc is proc and self.state == "active":
+            self.panel = None                # nothing streams for that panel any more
             if rc == 0:
                 self.state = "idle"          # input ended normally (test tone)
             else:
@@ -147,9 +164,13 @@ class Talkback:
             await self._stop_locked()
 
     async def _stop_locked(self) -> None:
+        self._gen += 1                       # a start still waiting for Protect gives up
         proc, self._proc = self._proc, None
         if proc and proc.returncode is None:
-            proc.terminate()
+            try:
+                proc.terminate()
+            except ProcessLookupError:       # ended by itself in the meantime
+                pass
             try:
                 await asyncio.wait_for(proc.wait(), 2.0)
             except TimeoutError:

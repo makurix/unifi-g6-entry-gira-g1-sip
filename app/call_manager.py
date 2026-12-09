@@ -27,10 +27,12 @@ logger = logging.getLogger("gira-bridge.call")
 HANGUP_SETTLE_DELAY = 0.3   # only used when an old session had to be torn down
 RING_AGAIN_MIN_SEC = 3.0    # a visitor hammering the button re-rings at most every 3 s
 RING_AGAIN_SETTLE = 2.0     # max wait for the old calls to close before dialling again
-RING_AGAIN = "_ring_again"  # queue marker (not a baresip instance name)
+RING_AGAIN = "_ring_again"  # queue markers (not baresip instance names)
+RETRY_DONE = "_retry_done"
 MAX_RINGS = 5               # 1 + up to 4 re-rings - a prankster cannot ring for ever
 EARLY_FAIL_SEC = 2.0        # a call that fails this soon, before ringing, is retried once
 EARLY_RETRY_DELAY = 0.3
+CALL_ID_RE = re.compile(r"call id:\s*(\S+)")    # in baresip's answer to "dialdir"
 SIP_ANSWER_RE = re.compile(r"^[1-6]\d\d\b")   # "486 Busy Here", "603 Decline" = the panel's answer
 
 
@@ -83,6 +85,9 @@ class RingSession:
         self._last_dial = 0.0
         self._retried: set[str] = set()
         self._queued_rings = 0
+        self._retries: dict[str, asyncio.Task] = {}     # instance -> pending early retry
+        self._call_ids: dict[str, str | None] = {}      # instance -> id of the call we track
+        self._old_ids: set[str] = set()                 # calls we are done with
 
     def ring_again(self) -> bool:
         """The visitor pressed the button again. While the panels still ring, ring them
@@ -101,26 +106,38 @@ class RingSession:
         """Called by the app for every baresip event while the session runs."""
         self.events.put_nowait((instance, msg))
 
-    async def _cmd(self, panel: Panel, command: str, params: str = "") -> bool:
+    async def _command(self, panel: Panel, command: str, params: str = "") -> dict | None:
+        """Send a command to a panel's baresip; its response, or None on any failure."""
         try:
             resp = await panel.client.command(command, params)
-            ok = bool(resp.get("ok", False))
-            if not ok:
-                logger.warning("%s: '%s %s' failed: %s", panel.name, command,
-                               params, resp.get("data"))
-            elif command == "hangupall" and hasattr(panel.client, "mark_idle"):
-                panel.client.mark_idle()
-            return ok
         except TimeoutError:
             # connected but silent = baresip hangs -> the app restarts that instance
             self.unresponsive.add(panel.name)
             logger.error("%s: '%s' not answered by baresip", panel.name, command)
-            return False
+            return None
         except Exception as e:  # ConnectionError
             logger.error("%s: '%s' error: %s", panel.name, command, e)
-            return False
+            return None
+        if not resp.get("ok", False):
+            logger.warning("%s: '%s %s' failed: %s", panel.name, command, params, resp.get("data"))
+            return None
+        if command == "hangupall" and hasattr(panel.client, "mark_idle"):
+            panel.client.mark_idle()
+        return resp
+
+    async def _cmd(self, panel: Panel, command: str, params: str = "") -> bool:
+        return await self._command(panel, command, params) is not None
 
     async def run(self) -> RingResult:
+        try:
+            return await self._run()
+        finally:
+            # also when cancelled from outside: leave no helper task behind
+            self._cancel_retries()
+            if self._hook_task and not self._hook_task.done():
+                self._hook_task.cancel()
+
+    async def _run(self) -> RingResult:
         loop = asyncio.get_running_loop()
         t_start = loop.time()
         active = [p for p in self.panels if p.uri]
@@ -161,7 +178,7 @@ class RingSession:
 
         # 3. event loop
         while True:
-            if all(s == "closed" for s in states.values()):
+            if all(s == "closed" for s in states.values()) and not self._retries:
                 outcome = "answered" if answered else "rejected"
                 break
             remaining = deadline - loop.time()
@@ -179,13 +196,29 @@ class RingSession:
 
             if instance == RING_AGAIN:
                 if answered is None:
+                    if not msg.get("deferred") and not self.events.empty():
+                        # handle what is already queued first - it may be a panel answering
+                        self.events.put_nowait((RING_AGAIN, {"deferred": True}))
+                        continue
                     await self._redial(active, states)
                     deadline = loop.time() + self.ring_timeout
+                continue
+            if instance == RETRY_DONE:
+                name = msg["instance"]
+                if not msg["ok"]:
+                    if states[name] == "dialing":
+                        states[name] = "closed"
+                elif answered is not None and name != answered:
+                    # another panel answered while this one was dialled again
+                    await self._cmd(by_name[name], "hangupall")
+                    states[name] = "closed"
                 continue
             if instance not in states or msg.get("class") != "call":
                 continue
             if msg.get("direction") not in (None, "outgoing"):
                 continue  # incoming = G1 "show video" session, not ours
+            if self._is_stale(instance, msg):
+                continue  # an older call on this instance (e.g. hung up for ringing again)
             etype = msg.get("type", "")
 
             if etype in ("CALL_RINGING", "CALL_PROGRESS"):
@@ -203,6 +236,7 @@ class RingSession:
                     states[instance] = "established"
                     deadline = loop.time() + self.max_talk
                     logger.info("Call answered on %s.", instance)
+                    self._cancel_retries()
                     others = [by_name[n] for n, s in states.items()
                               if n != instance and s != "closed"]
                     for o in others:
@@ -220,27 +254,29 @@ class RingSession:
                     # Failed locally before it could ring (e.g. a device briefly busy,
                     # "Unknown error -16"): one retry costs 0.3 s, a missed ring costs the
                     # visitor. A SIP answer of the panel (busy, decline) is respected.
+                    # In the background: events of the other panel go on meanwhile.
                     self._retried.add(instance)
                     logger.warning("%s: call failed immediately (%s) - retrying once.", instance,
                                    reason or "no reason")
-                    await asyncio.sleep(EARLY_RETRY_DELAY)
-                    p = by_name[instance]
-                    if not await self._cmd(p, "dialdir", f"{p.uri} {self.dial_params}"):
-                        states[instance] = "closed"
+                    self._forget_call(instance)
+                    self._retries[instance] = asyncio.create_task(self._retry(by_name[instance]))
                     continue
                 if states[instance] != "closed":
-                    logger.info("%s closed the call (%s).", instance,
-                                msg.get("param", "") or "no reason")
+                    logger.info("%s closed the call (%s).", instance, reason or "no reason")
                 states[instance] = "closed"
                 if instance == answered:
                     outcome = "answered"
                     break
 
-        # 4. cleanup: stop talkback, hang up whatever is still up
+        # 4. cleanup: hang up whatever is still up, stop talkback
+        self.state = "closing"             # no more ringing again from here on
+        self._cancel_retries()
         still_up = [by_name[n] for n, s in states.items() if s != "closed"]
-        jobs = [self._cmd(p, "hangupall") for p in still_up]
+        if self._hook_task and not self._hook_task.done():
+            self._hook_task.cancel()       # talkback still starting: don't wait for Protect
         if self._hook_task:
             await asyncio.gather(self._hook_task, return_exceptions=True)
+        jobs = [self._cmd(p, "hangupall") for p in still_up]
         if self.on_finished:
             jobs.append(self._safe(self.on_finished()))
         if jobs:
@@ -253,21 +289,56 @@ class RingSession:
                           states=dict(states), unresponsive=sorted(self.unresponsive),
                           rings=self.rings)
 
+    async def _dial_one(self, panel: Panel) -> bool:
+        resp = await self._command(panel, "dialdir", f"{panel.uri} {self.dial_params}")
+        if resp is None:
+            return False
+        m = CALL_ID_RE.search(str(resp.get("data", "")))
+        self._call_ids[panel.name] = m.group(1) if m else None
+        return True
+
     async def _dial(self, panels: list[Panel]) -> list[bool]:
-        ok = await asyncio.gather(*(self._cmd(p, "dialdir", f"{p.uri} {self.dial_params}")
-                                    for p in panels))
+        ok = await asyncio.gather(*(self._dial_one(p) for p in panels))
         self._last_dial = time.monotonic()
         return list(ok)
+
+    async def _retry(self, panel: Panel) -> None:
+        await asyncio.sleep(EARLY_RETRY_DELAY)
+        ok = self.state == "ringing" and await self._dial_one(panel)   # not if answered meanwhile
+        self._retries.pop(panel.name, None)
+        self.events.put_nowait((RETRY_DONE, {"instance": panel.name, "ok": ok}))
+
+    def _cancel_retries(self) -> None:
+        for task in self._retries.values():
+            task.cancel()
+        self._retries.clear()
+
+    def _forget_call(self, instance: str) -> None:
+        """The tracked call of this instance is over: its later events are stale."""
+        cid = self._call_ids.pop(instance, None)
+        if cid:
+            self._old_ids.add(cid)
+
+    def _is_stale(self, instance: str, msg: dict) -> bool:
+        cid = msg.get("id")
+        if not cid:
+            return False
+        if cid in self._old_ids:
+            return True
+        current = self._call_ids.get(instance)
+        return current is not None and cid != current
 
     async def _redial(self, active: list[Panel], states: dict) -> None:
         """Hang up the ringing calls and dial every panel again (fresh ringtone)."""
         self.rings += 1
         self._queued_rings = max(0, self._queued_rings - 1)
         logger.info("Rung again at the door - ringing the panels again.")
+        self._cancel_retries()
+        for p in active:
+            self._forget_call(p.name)      # late events of the old calls are ignored
         ringing = {p.name for p in active if states[p.name] != "closed"}
         await asyncio.gather(*(self._cmd(p, "hangupall") for p in active))
-        # Wait until the old calls are gone: their CALL_CLOSED must not be taken
-        # for the new calls being rejected.
+        # Give the panels a moment to end the old calls before they are called again.
         loop = asyncio.get_running_loop()
         end = loop.time() + RING_AGAIN_SETTLE
         while ringing and loop.time() < end:
@@ -275,9 +346,10 @@ class RingSession:
                 inst, msg = await asyncio.wait_for(self.events.get(), end - loop.time())
             except TimeoutError:
                 break
-            if msg.get("type") == "CALL_CLOSED":
+            if msg.get("type") == "CALL_CLOSED" and msg.get("direction") in (None, "outgoing"):
                 ringing.discard(inst)
         self._drain()
+        self._retried.clear()              # the new calls may be retried once again
         for p, ok in zip(active, await self._dial(active), strict=True):
             states[p.name] = "dialing" if ok else "closed"
 
