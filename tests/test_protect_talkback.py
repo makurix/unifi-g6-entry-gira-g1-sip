@@ -1,0 +1,277 @@
+"""Tests for the Protect API client, the ring event stream and talkback."""
+import asyncio
+import json
+import os
+import socket
+import sys
+
+import httpx
+import pytest
+from websockets.asyncio.server import serve
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
+from protect_api import (  # noqa: E402
+    ProtectClient,
+    ProtectError,
+    RingListener,
+    TalkbackBusy,
+    TalkbackSession,
+    normalize_rtsp_url,
+)
+from talkback import Talkback, alsa_capture_device, build_output_args  # noqa: E402
+
+CAM = "66d025b301ebc903e80003ea"
+
+
+def mock_protect(handler):
+    return ProtectClient("192.168.30.1", "testkey123", transport=httpx.MockTransport(handler))
+
+
+# ------------------------------------------------------------------ REST
+class TestProtectClient:
+    @pytest.mark.asyncio
+    async def test_list_cameras_and_auth_header(self):
+        seen = {}
+
+        def h(req: httpx.Request):
+            seen["key"] = req.headers.get("x-api-key")
+            seen["path"] = req.url.path
+            return httpx.Response(200, json=[
+                {"id": CAM, "name": "G6 Entry", "state": "CONNECTED", "hasPackageCamera": True,
+                 "featureFlags": {"hasSpeaker": True, "hasMic": True}},
+                {"id": "aaaaaaaaaaaa", "name": "Garden", "featureFlags": {"hasSpeaker": False}}])
+        c = mock_protect(h)
+        cams = await c.list_cameras()
+        await c.close()
+        assert seen == {"key": "testkey123", "path": "/proxy/protect/integration/v1/cameras"}
+        assert cams[0]["hasSpeaker"] and not cams[1]["hasSpeaker"]
+
+    @pytest.mark.asyncio
+    async def test_bad_key(self):
+        c = mock_protect(lambda r: httpx.Response(401))
+        with pytest.raises(ProtectError, match="API key"):
+            await c.list_cameras()
+        await c.close()
+
+    @pytest.mark.asyncio
+    async def test_rtsp_existing_low_stream(self):
+        c = mock_protect(lambda r: httpx.Response(200, json={
+            "high": None, "medium": None, "low": "rtsps://192.168.30.1:7441/AbC?enableSrtp",
+            "package": None}))
+        assert await c.get_rtsp_url(CAM) == "rtsp://192.168.30.1:7447/AbC"
+        await c.close()
+
+    @pytest.mark.asyncio
+    async def test_rtsp_created_when_missing(self):
+        calls = []
+
+        def h(req):
+            calls.append((req.method, json.loads(req.content) if req.content else None))
+            if req.method == "GET":
+                return httpx.Response(200, json={"high": None, "medium": None, "low": None})
+            return httpx.Response(200, json={"low": "rtsps://192.168.30.1:7441/New?enableSrtp"})
+        c = mock_protect(h)
+        assert await c.get_rtsp_url(CAM) == "rtsp://192.168.30.1:7447/New"
+        assert calls == [("GET", None), ("POST", {"qualities": ["low"]})]
+        await c.close()
+
+    @pytest.mark.asyncio
+    async def test_talkback_session_and_busy(self):
+        c = mock_protect(lambda r: httpx.Response(200, json={
+            "url": "rtp://192.168.30.50:7004", "codec": "opus", "samplingRate": 24000,
+            "bitsPerSample": 16}))
+        s = await c.create_talkback(CAM)
+        assert (s.url, s.codec, s.sampling_rate) == ("rtp://192.168.30.50:7004", "opus", 24000)
+        await c.close()
+        c = mock_protect(lambda r: httpx.Response(409))
+        with pytest.raises(TalkbackBusy):
+            await c.create_talkback(CAM)
+        await c.close()
+
+    @pytest.mark.asyncio
+    async def test_html_answer_gives_clear_error(self):
+        c = mock_protect(lambda r: httpx.Response(200, text="<html>login</html>",
+                                                  headers={"content-type": "text/html"}))
+        with pytest.raises(ProtectError, match="not JSON"):
+            await c.list_cameras()
+        await c.close()
+
+    @pytest.mark.asyncio
+    async def test_unreachable(self):
+        def h(req):
+            raise httpx.ConnectError("refused")
+        c = mock_protect(h)
+        with pytest.raises(ProtectError, match="not reachable"):
+            await c.list_cameras()
+        await c.close()
+
+
+@pytest.mark.parametrize("src,expected", [
+    ("rtsps://192.168.30.1:7441/AbC?enableSrtp", "rtsp://192.168.30.1:7447/AbC"),
+    ("rtsps://192.168.30.1/AbC", "rtsp://192.168.30.1:7447/AbC"),
+    ("rtsp://192.168.30.1:7447/AbC", "rtsp://192.168.30.1:7447/AbC"),
+    ("rtsps://cam.local:8443/x", "rtsps://cam.local:8443/x"),
+])
+def test_normalize_rtsp(src, expected):
+    assert normalize_rtsp_url(src) == expected
+
+
+# ------------------------------------------------------------------ ring events
+def ring_msg(event_id, device=CAM, typ="add", etype="ring"):
+    return json.dumps({"type": typ, "item": {"id": event_id, "modelKey": "event", "type": etype,
+                                             "start": 1, "end": None, "device": device}})
+
+
+class TestRingListener:
+    def test_filter(self):
+        rl = RingListener("h", "k", CAM, on_ring=None)
+        assert rl.is_ring(json.loads(ring_msg("e1")))
+        assert not rl.is_ring(json.loads(ring_msg("e1")))                 # duplicate id
+        assert not rl.is_ring(json.loads(ring_msg("e2", typ="update")))   # end of event
+        assert not rl.is_ring(json.loads(ring_msg("e3", etype="motion")))
+        assert not rl.is_ring(json.loads(ring_msg("e4", device="othercam")))
+
+    @pytest.mark.asyncio
+    async def test_websocket_end_to_end_with_reconnect(self):
+        rings, headers = [], []
+        conns = 0
+
+        async def handler(ws):
+            nonlocal conns
+            conns += 1
+            headers.append(ws.request.headers.get("X-API-Key"))
+            await ws.send(ring_msg(f"ev{conns}", etype="motion"))
+            await ws.send(ring_msg(f"ev{conns}"))
+            if conns == 1:
+                await ws.close()            # simulate console restart
+                return
+            await asyncio.sleep(5)
+
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+
+            async def on_ring(item):
+                rings.append(item["id"])
+
+            import protect_api
+            protect_api.RECONNECT_MIN_SEC = 0.1
+            rl = RingListener(f"127.0.0.1:{port}", "secret", CAM, on_ring, scheme="ws")
+            # RingListener builds .../proxy/protect/integration/v1/subscribe/events - any path is ok
+            rl.start()
+            for _ in range(100):
+                if len(rings) >= 2:
+                    break
+                await asyncio.sleep(0.05)
+            assert rl.connected
+            await rl.stop()
+        assert rings == ["ev1", "ev2"]
+        assert headers[0] == "secret"
+
+
+# ------------------------------------------------------------------ talkback
+def test_output_args_opus():
+    args = build_output_args(TalkbackSession("rtp://10.0.0.5:7004", "opus", 24000), 3)
+    assert args[-3:] == ["-f", "rtp", "rtp://10.0.0.5:7004"]
+    assert "libopus" in args and "24000" in args
+    assert "volume=+3.0dB" in args[args.index("-af") + 1]
+
+
+def test_output_args_odd_opus_rate_and_aac():
+    args = build_output_args(TalkbackSession("rtp://10.0.0.5:7004", "opus", 22050), 0)
+    assert "24000" in args
+    args = build_output_args(TalkbackSession("udp://10.0.0.5:7004", "aac", 22050), 0)
+    assert args[-3:] == ["-f", "adts", "udp://10.0.0.5:7004"]
+
+
+@pytest.mark.parametrize("url,codec", [("rtp://10.0.0.5:7004;rm -rf", "opus"),
+                                       ("http://x:1", "opus"), ("rtp://10.0.0.5:7004", "vorbis")])
+def test_output_args_rejected(url, codec):
+    with pytest.raises(ProtectError):
+        build_output_args(TalkbackSession(url, codec, 24000), 0)
+
+
+def test_alsa_devices():
+    assert alsa_capture_device("g1") == "plughw:Loopback,1,1"
+    assert alsa_capture_device("g2") == "plughw:Loopback,1,2"
+
+
+class FakeTalkbackClient:
+    configured = True
+
+    def __init__(self, url, busy_times=0):
+        self.url, self.busy_times, self.calls = url, busy_times, 0
+
+    async def create_talkback(self, cam):
+        self.calls += 1
+        if self.calls <= self.busy_times:
+            raise TalkbackBusy("busy")
+        return TalkbackSession(self.url, "opus", 24000)
+
+
+def _udp_listener():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    s.setblocking(False)
+    return s
+
+
+@pytest.mark.asyncio
+async def test_talkback_streams_opus_rtp_to_session_url():
+    """Real FFmpeg: test source -> Opus RTP -> local UDP 'camera'."""
+    sock = _udp_listener()
+    port = sock.getsockname()[1]
+    tb = Talkback()
+    client = FakeTalkbackClient(f"rtp://127.0.0.1:{port}", busy_times=1)
+    import talkback as tbmod
+    orig = asyncio.sleep
+
+    async def fast_sleep(t):
+        await orig(min(t, 0.01))
+    tbmod.asyncio.sleep = fast_sleep        # skip the 1 s busy back-off
+    try:
+        ok = await tb.start("g2", client, CAM, 0.0, input_args=[
+            "-re", "-f", "lavfi", "-i", "sine=frequency=500:sample_rate=8000"])
+    finally:
+        tbmod.asyncio.sleep = orig
+    assert ok and tb.state == "active" and tb.panel == "g2" and client.calls == 2
+    packets = []
+    for _ in range(60):
+        await asyncio.sleep(0.05)
+        try:
+            while True:
+                packets.append(sock.recv(2048))
+        except BlockingIOError:
+            pass
+        if len(packets) >= 20:
+            break
+    await tb.stop()
+    sock.close()
+    assert tb.state == "idle"
+    assert len(packets) >= 20, f"only {len(packets)} RTP packets"
+    p = packets[5]
+    assert p[0] >> 6 == 2                      # RTP version 2
+    assert 96 <= (p[1] & 0x7F) <= 127          # dynamic payload type (Opus)
+
+
+@pytest.mark.asyncio
+async def test_talkback_off_without_api():
+    tb = Talkback()
+    assert await tb.start("g1", None, CAM) is False
+    assert tb.state == "off"
+
+
+@pytest.mark.asyncio
+async def test_test_tone_finishes():
+    sock = _udp_listener()
+    tb = Talkback()
+    client = FakeTalkbackClient(f"rtp://127.0.0.1:{sock.getsockname()[1]}")
+    ok = await tb.test_tone(client, CAM, seconds=0.5)
+    n = 0
+    try:
+        while True:
+            sock.recv(2048)
+            n += 1
+    except BlockingIOError:
+        pass
+    sock.close()
+    assert ok and n >= 10 and tb.state == "idle"

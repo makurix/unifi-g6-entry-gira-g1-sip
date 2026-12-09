@@ -1,0 +1,907 @@
+"""Tests for bridge.py."""
+import asyncio
+import os
+import sys
+import tempfile
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+import pytest_asyncio
+
+_TMP = tempfile.mkdtemp(prefix="gira-test-")
+os.environ.update({
+    "GIRA_CONFIG_FILE": os.path.join(_TMP, "config.env"),
+    "GIRA_PREVIEW_CMD": (f"{sys.executable} -c \"import sys; "
+                         f"sys.stdout.buffer.write(bytes([255, 216]) + b'jpeg')\""),
+    "GIRA_FEED_FILE": os.path.join(_TMP, "feed.stats"),
+    "GIRA_SUPERVISOR_SOCK": os.path.join(_TMP, "nonexistent.sock"),
+    "GIRA_LOG_DIR": os.path.join(_TMP, "logs"),
+    "UNIFI_RTSP_URL": "rtsp://192.168.1.1:7447/teststream",
+    "G1_PANEL_1_SIP": "sip:panel1@192.168.1.100",
+    "G1_PANEL_2_SIP": "sip:panel2@192.168.1.101",
+    "CALLER_ID_NAME": "Test Door",
+    "PROTECT_HOST": "192.168.30.1",
+    "PROTECT_API_KEY": "abcdefgh12345",
+    "PROTECT_CAMERA_ID": "aaaaaaaaaaaa",
+})
+os.makedirs(os.environ["GIRA_LOG_DIR"], exist_ok=True)
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
+import bridge as wl  # noqa: E402
+
+CONFIG = os.environ["GIRA_CONFIG_FILE"]
+LOGS = os.environ["GIRA_LOG_DIR"]
+
+
+@pytest.fixture(autouse=True)
+def reset_state():
+    if os.path.exists(CONFIG):
+        os.remove(CONFIG)
+    wl.last_ring_time = 0
+    wl._status_cache = None
+    wl.call_lock = asyncio.Lock()
+    wl.active_session = None
+    wl.panel_calls.clear()
+    wl.load_config_to_cache()
+    yield
+    wl._status_cache = None
+    wl.panel_calls.clear()
+
+
+@pytest_asyncio.fixture
+async def client():
+    from httpx import ASGITransport, AsyncClient
+    with patch.object(wl, "fetch_all_statuses", new=AsyncMock(return_value={
+            "ffmpeg_loopback": "active", "baresip_g1": "active",
+            "baresip_g2": "active", "bridge": "active"})), \
+            patch.object(wl, "apply_protect_config", new=AsyncMock()):
+        async with AsyncClient(transport=ASGITransport(app=wl.app, client=("127.0.0.1", 1234)),
+                               base_url="http://testserver") as c:
+            yield c
+
+
+# ---------------------------------------------------------------- config
+class TestConfig:
+    def test_env_values_used_without_file(self):
+        assert wl.cached_config["G1_PANEL_1_SIP"] == "sip:panel1@192.168.1.100"
+        assert wl.cached_config["VIDEO_LAYOUT"] == "portrait_face"
+        assert wl.cached_config["PROTECT_STREAM_QUALITY"] == "medium"
+
+    def test_file_overrides_env(self):
+        with open(CONFIG, "w") as f:
+            f.write("G1_PANEL_1_SIP='sip:new@10.0.0.5'\nDEBUG_LOGGING='TRUE'\n")
+        wl.load_config_to_cache()
+        assert wl.cached_config["G1_PANEL_1_SIP"] == "sip:new@10.0.0.5"
+        assert wl.cached_config["DEBUG_LOGGING"] == "true"
+
+    def test_removed_options_fall_back(self):
+        """Values of options that no longer exist must not break anything."""
+        with open(CONFIG, "w") as f:
+            f.write("VIDEO_PROFILE='wide'\nVIDEO_LAYOUT='landscape_legacy'\n"
+                    "PROTECT_STREAM_QUALITY='ultra'\nVIDEO_DIRECTION='sendrecv'\n")
+        wl.load_config_to_cache()
+        assert wl.cached_config["VIDEO_PROFILE"] == "vga"
+        assert wl.cached_config["VIDEO_LAYOUT"] == "portrait_face"
+        assert wl.cached_config["PROTECT_STREAM_QUALITY"] == "medium"
+        assert "VIDEO_DIRECTION" not in wl.cached_config
+
+    def test_hostport(self):
+        assert wl._hostport("127.0.0.1:4445", 1) == ("127.0.0.1", 4445)
+        assert wl._hostport("garbage", 4444) == ("garbage", 4444)
+
+    def test_config_export_is_shell_safe(self):
+        import subprocess
+        with open(CONFIG, "w") as f:
+            f.write("CALLER_ID_NAME='x; touch /tmp/pwned_gira'\n")
+        out = subprocess.run([sys.executable, os.path.join(os.path.dirname(wl.__file__),
+                              "config_export.py")], capture_output=True, text=True,
+                             env=dict(os.environ)).stdout
+        res = subprocess.run(["bash", "-c", out + '\nprintf "%s" "$CALLER_ID_NAME"'],
+                             capture_output=True, text=True)
+        assert res.stdout == "x; touch /tmp/pwned_gira"
+        assert not os.path.exists("/tmp/pwned_gira")
+
+
+class TestConfigUpdateModel:
+    def _valid(self, **kw):
+        data = dict(PROTECT_HOST="192.168.30.1", PROTECT_API_KEY="abcdefgh12345",
+                    PROTECT_CAMERA_ID="aaaaaaaaaaaa", G1_PANEL_1_SIP="sip:a@1.2.3.4",
+                    G1_PANEL_2_SIP="", CALLER_ID_NAME="Door", CALL_DURATION_SEC=30,
+                    MAX_TALK_SEC=180, VIDEO_LAYOUT="portrait_face", VIDEO_CROP_TOP=0.15,
+                    VIDEO_FPS=15, TALKBACK_GAIN_DB=0)
+        data.update(kw)
+        return wl.ConfigUpdate(**data)
+
+    def test_valid(self):
+        assert self._valid().VIDEO_LAYOUT == "portrait_face"
+
+    @pytest.mark.parametrize("kw", [
+        {"G1_PANEL_1_SIP": "panel@1.2.3.4"},
+        {"G1_PANEL_1_SIP": ""},
+        {"PROTECT_HOST": "http://console"},
+        {"PROTECT_HOST": ""},
+        {"PROTECT_API_KEY": ""},
+        {"PROTECT_CAMERA_ID": ""},
+        {"PROTECT_STREAM_QUALITY": "ultra"},
+        {"VIDEO_LAYOUT": "landscape_legacy"},
+        {"VIDEO_PROFILE": "wide"},
+        {"CALLER_ID_NAME": ""},
+        {"CALLER_ID_NAME": "x" * 41},
+        {"CALLER_ID_NAME": 'Bad"Name'},
+        {"CALL_DURATION_SEC": 2},
+        {"MAX_TALK_SEC": 5000},
+        {"VIDEO_LAYOUT": "fisheye"},
+        {"VIDEO_CROP_TOP": 0.9},
+        {"VIDEO_FPS": 60},
+    ])
+    def test_invalid(self, kw):
+        with pytest.raises(Exception):
+            self._valid(**kw)
+
+    def test_panel2_optional(self):
+        assert self._valid(G1_PANEL_2_SIP=" ").G1_PANEL_2_SIP == ""
+        with pytest.raises(Exception):
+            self._valid(G1_PANEL_2_SIP="panel@1.2.3.4")
+
+
+# ---------------------------------------------------------------- trigger
+class TestTriggerSipCalls:
+    @pytest.mark.asyncio
+    async def test_runs_ring_session_with_config(self):
+        fake = MagicMock(connected=True)
+        fake.command = AsyncMock(return_value={"ok": True})
+        wl.baresip_clients.update({"g1": fake, "g2": fake})
+        wl.cached_config.update({"CALL_DURATION_SEC": "1", "MAX_TALK_SEC": "60"})
+        captured = {}
+
+        class FakeSession:
+            def __init__(self, panels, ring, talk, **kw):
+                captured.update(panels=panels, ring=ring, talk=talk, **kw)
+                self.state, self.answered_by = "ringing", None
+
+            async def run(self):
+                captured["active"] = wl.active_session is self
+                from call_manager import RingResult
+                return RingResult(outcome="timeout")
+
+        try:
+            with patch.object(wl, "RingSession", FakeSession):
+                await wl.trigger_sip_calls()
+        finally:
+            wl.baresip_clients.clear()
+        assert [p.uri for p in captured["panels"]] == ["sip:panel1@192.168.1.100",
+                                                       "sip:panel2@192.168.1.101"]
+        assert captured["ring"] == 1 and captured["talk"] == 60
+        assert captured["active"] is True
+        assert wl.active_session is None
+        assert wl.last_ring_result["outcome"] == "timeout"
+        # no camera picture (no feed stats) -> the panels still ring, without video
+        assert captured["with_video"] is False and wl.last_ring_result["video"] is False
+        assert set(wl.last_ring_result["peak"]) == {"cpu", "core_max", "temp_c", "fps_min"}
+
+    @pytest.mark.asyncio
+    async def test_rings_with_video_when_feed_is_live(self):
+        fake = MagicMock(connected=True)
+        fake.command = AsyncMock(return_value={"ok": True})
+        wl.baresip_clients.update({"g1": fake})
+        captured = {}
+
+        class FakeSession:
+            def __init__(self, panels, ring, talk, **kw):
+                captured.update(kw)
+                self.state, self.answered_by = "ringing", None
+
+            async def run(self):
+                from call_manager import RingResult
+                return RingResult(outcome="timeout")
+
+        with open(os.environ["GIRA_FEED_FILE"], "w") as f:
+            f.write("fps=15.0\nspeed=1.00x\nframes=30\n")
+        try:
+            with patch.object(wl, "RingSession", FakeSession):
+                await wl.trigger_sip_calls()
+        finally:
+            wl.baresip_clients.clear()
+            os.remove(os.environ["GIRA_FEED_FILE"])
+        assert captured["with_video"] is True
+
+    @pytest.mark.asyncio
+    async def test_hanging_baresip_is_restarted(self):
+        """ctrl connected but no answer (baresip stuck) -> restart that instance only."""
+        fake = MagicMock(connected=True)
+        fake.name = "g1"
+        fake.command = AsyncMock(return_value={"ok": True})
+        wl.baresip_clients.update({"g1": fake})
+        wl.cached_config.update({"G1_PANEL_2_SIP": ""})
+
+        class Stuck:
+            def __init__(self, *a, **kw):
+                self.state, self.answered_by = "ringing", None
+
+            async def run(self):
+                from call_manager import RingResult
+                return RingResult(outcome="timeout", unresponsive=["g1"])
+
+        try:
+            with patch.object(wl, "RingSession", Stuck), \
+                 patch.object(wl, "async_restart_services", new=AsyncMock()) as rs:
+                await wl.trigger_sip_calls()
+        finally:
+            wl.baresip_clients.clear()
+        rs.assert_awaited_once_with(["baresip_g1"])
+
+    @pytest.mark.asyncio
+    async def test_no_targets(self):
+        wl.cached_config.update({"G1_PANEL_1_SIP": "", "G1_PANEL_2_SIP": ""})
+        with patch.object(wl, "RingSession") as rs:
+            await wl.trigger_sip_calls()
+        rs.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_events_routed_to_active_session(self):
+        session = MagicMock()
+        wl.active_session = session
+        await wl.on_baresip_event("g1", {"class": "call", "type": "CALL_RINGING"})
+        session.push_event.assert_called_once()
+        wl.active_session = None
+        await wl.on_baresip_event("g1", {"class": "call", "type": "CALL_RINGING"})
+
+    @pytest.mark.asyncio
+    async def test_session_exception_is_logged_and_hung_up(self):
+        fake = MagicMock(connected=True)
+        fake.command = AsyncMock(return_value={"ok": True})
+        wl.baresip_clients.update({"g1": fake})
+        wl.cached_config.update({"G1_PANEL_2_SIP": ""})
+
+        class Boom:
+            def __init__(self, *a, **kw):
+                self.state, self.answered_by = "ringing", None
+
+            async def run(self):
+                raise RuntimeError("boom")
+
+        try:
+            with patch.object(wl, "RingSession", Boom):
+                await wl.trigger_sip_calls()      # must not raise
+        finally:
+            wl.baresip_clients.clear()
+        fake.command.assert_awaited_with("hangupall")
+        assert wl.active_session is None and not wl.call_lock.locked()
+
+    @pytest.mark.asyncio
+    async def test_spawn_keeps_reference_until_done(self):
+        done = asyncio.Event()
+
+        async def job():
+            await done.wait()
+
+        t = wl.spawn(job())
+        assert t in wl._bg_tasks
+        done.set()
+        await t
+        await asyncio.sleep(0)
+        assert t not in wl._bg_tasks
+
+
+# ---------------------------------------------------------------- supervisor
+class TestSupervisor:
+    def test_parse_status(self):
+        out = ("baresip_g1                       RUNNING   pid 12, uptime 0:01:00\n"
+               "baresip_g2                       FATAL     Exited too quickly\n"
+               "ffmpeg_loopback                  STARTING  \n"
+               "bridge                           STOPPED   Not started\n")
+        assert wl.parse_supervisor_status(out) == {
+            "baresip_g1": "active", "baresip_g2": "failed",
+            "ffmpeg_loopback": "activating", "bridge": "inactive"}
+
+    @pytest.mark.parametrize("vals,expected", [
+        (("active", "active", "active"), "online"),
+        (("failed", "inactive", "unknown"), "offline"),
+        (("active", "failed", "active"), "degraded"),
+    ])
+    def test_system_status(self, vals, expected):
+        assert wl._compute_system_status(*vals) == expected
+
+    @pytest.mark.asyncio
+    async def test_restart_refuses_unknown(self):
+        with patch.object(wl, "_supervisorctl", new=AsyncMock()) as sc:
+            await wl.async_restart_services(["ffmpeg_loopback", "sshd"])
+        sc.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_restart_calls_supervisorctl(self):
+        with patch.object(wl, "_supervisorctl", new=AsyncMock(return_value=(0, ""))) as sc:
+            await wl.async_restart_services(["baresip_g1", "baresip_g2"])
+        sc.assert_awaited_once_with("restart", "baresip_g1", "baresip_g2", timeout=60.0)
+
+    @pytest.mark.asyncio
+    async def test_self_restart_runs_detached(self):
+        with patch.object(wl.subprocess, "Popen") as popen, \
+             patch.object(wl, "_supervisorctl", new=AsyncMock()) as sc:
+            await wl.async_restart_services(["ffmpeg_loopback", "bridge"])
+        sc.assert_not_called()
+        assert popen.call_args.kwargs["start_new_session"] is True
+        assert popen.call_args.args[0][-2:] == ["ffmpeg_loopback", "bridge"]
+
+    @pytest.mark.asyncio
+    async def test_status_via_xmlrpc(self):
+        with patch.object(wl, "_supervisor_states_sync",
+                          return_value={"baresip_g1": "active"}), \
+             patch.object(wl, "_supervisorctl", new=AsyncMock()) as sc:
+            assert (await wl.fetch_all_statuses())["baresip_g1"] == "active"
+        sc.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_status_cached(self):
+        with patch.object(wl, "_supervisorctl",
+                          new=AsyncMock(return_value=(0, "baresip_g1 RUNNING x\n"))) as sc:
+            await wl.fetch_all_statuses()
+            assert (await wl.fetch_all_statuses())["baresip_g1"] == "active"
+        assert sc.await_count == 1
+
+
+# ---------------------------------------------------------------- logs
+class TestLogs:
+    def _write(self, name, text, mode="w"):
+        with open(os.path.join(LOGS, f"{name}.log"), mode) as f:
+            f.write(text)
+
+    def test_missing_file(self):
+        assert wl.read_service_log("nope") == ("No logs available.", None)
+
+    def test_tail_and_incremental(self):
+        self._write("baresip_g1", "".join(f"line {i}\n" for i in range(500)))
+        text, cur = wl.read_service_log("baresip_g1", lines=3)
+        assert text == "line 497\nline 498\nline 499"
+        self._write("baresip_g1", "new 1\nnew 2\n", mode="a")
+        text2, cur2 = wl.read_service_log("baresip_g1", after_cursor=cur)
+        assert text2 == "new 1\nnew 2"
+        assert wl.read_service_log("baresip_g1", after_cursor=cur2)[0] == ""
+
+    def test_ansi_codes_removed(self):
+        self._write("baresip_g2", "\x1b[31maudio: start failed\n\x1b[;mok\n")
+        assert wl.read_service_log("baresip_g2")[0] == "audio: start failed\nok"
+
+    def test_truncated_file_returns_tail(self):
+        self._write("ffmpeg_loopback", "a\n" * 100)
+        _, cur = wl.read_service_log("ffmpeg_loopback")
+        self._write("ffmpeg_loopback", "fresh\n")
+        text, _ = wl.read_service_log("ffmpeg_loopback", after_cursor=cur)
+        assert text == "fresh"
+
+
+# ---------------------------------------------------------------- endpoints
+FORM = {"PROTECT_HOST": "192.168.30.1", "PROTECT_API_KEY": "abcdefgh12345",
+        "PROTECT_CAMERA_ID": "aaaaaaaaaaaa", "PROTECT_STREAM_QUALITY": "medium",
+        "G1_PANEL_1_SIP": "sip:p1@192.168.1.100", "G1_PANEL_2_SIP": "",
+        "CALLER_ID_NAME": "Test Door", "CALL_DURATION_SEC": "30", "MAX_TALK_SEC": "180",
+        "VIDEO_LAYOUT": "portrait_face", "VIDEO_CROP_TOP": "0.15", "VIDEO_FPS": "15", "VIDEO_PROFILE": "vga",
+        "TALKBACK_ENABLED": "true", "TALKBACK_GAIN_DB": "0"}
+
+
+class TestEndpoints:
+    @pytest.mark.asyncio
+    async def test_dashboard_renders(self, client):
+        r = await client.get("/")
+        assert r.status_code == 200
+        assert "Video layout" in r.text and "Raspberry Pi" in r.text
+        for gone in ("webhook", "Webhook", "RTSP", "VIDEO_DIRECTION"):
+            assert gone not in r.text
+
+    @pytest.mark.asyncio
+    async def test_webhook_endpoint_is_gone(self, client):
+        assert (await client.post("/webhook", json={})).status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_logs_page_renders(self, client):
+        r = await client.get("/logs")
+        assert r.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_health(self, client):
+        r = await client.get("/health")              # no baresip connected in this test
+        assert r.status_code == 503 and r.json()["sip"] is False
+        wl.baresip_clients["g1"] = MagicMock(connected=True)
+        try:
+            r = await client.get("/health")
+        finally:
+            wl.baresip_clients.clear()
+        assert r.status_code == 200 and r.json()["status"] == "ok"
+
+    @pytest.mark.asyncio
+    async def test_api_status(self, client):
+        d = (await client.get("/api/status")).json()
+        assert d["system"] == "online" and d["call"]["state"] == "idle"
+        assert d["pi"]["cores"] >= 1 and 0 < d["pi"]["mem_pct"] < 100
+        assert isinstance(d["pi"]["warnings"], list)
+
+    @pytest.mark.asyncio
+    async def test_api_logs_bad_cursor_json(self, client):
+        r = await client.get("/api/logs", params={"cursors": "{broken"})
+        assert r.status_code == 200 and "logs" in r.json()
+
+    @pytest.mark.asyncio
+    async def test_save_config_only_sip_change_no_restart(self, client):
+        with patch.object(wl, "async_restart_services", new=AsyncMock()) as rs:
+            r = await client.post("/update-config", data=FORM, follow_redirects=False)
+        assert r.status_code == 303 and "Settings%20saved" in r.headers["location"]
+        rs.assert_not_called()
+        assert wl.cached_config["G1_PANEL_1_SIP"] == "sip:p1@192.168.1.100"
+        assert "G1_PANEL_1_SIP='sip:p1@192.168.1.100'" in open(CONFIG).read()
+        # unchanged values are not rewritten
+        assert "CALLER_ID_NAME" not in open(CONFIG).read()
+
+    @pytest.mark.asyncio
+    async def test_save_config_caller_name_restarts_only_baresip(self, client):
+        with patch.object(wl, "async_restart_services", new=AsyncMock()) as rs:
+            await client.post("/update-config", data=dict(FORM, CALLER_ID_NAME="Haustuer"),
+                              follow_redirects=False)
+        rs.assert_awaited_once_with(["baresip_g1", "baresip_g2"])
+
+    @pytest.mark.asyncio
+    async def test_save_config_no_changes(self, client):
+        wl.cached_config.update({"G1_PANEL_1_SIP": "sip:p1@192.168.1.100", "G1_PANEL_2_SIP": ""})
+        r = await client.post("/update-config", data=FORM, follow_redirects=False)
+        assert "No%20changes" in r.headers["location"]
+
+    @pytest.mark.asyncio
+    async def test_save_config_layout_change_restarts(self, client):
+        data = dict(FORM, VIDEO_LAYOUT="portrait_full")
+        with patch.object(wl, "async_restart_services", new=AsyncMock()) as rs:
+            r = await client.post("/update-config", data=data, follow_redirects=False)
+        assert "restarting" in r.headers["location"]
+        rs.assert_awaited_once_with(["ffmpeg_loopback"])
+
+    @pytest.mark.asyncio
+    async def test_save_config_invalid(self, client):
+        r = await client.post("/update-config", data=dict(FORM, G1_PANEL_1_SIP="nope"),
+                              follow_redirects=False)
+        assert "Validation%20Failed" in r.headers["location"]
+        assert not os.path.exists(CONFIG)
+
+    @pytest.mark.asyncio
+    async def test_csrf_blocked(self, client):
+        r = await client.post("/update-config", data=FORM,
+                              headers={"origin": "http://evil.com", "host": "testserver"})
+        assert r.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_test_ring(self, client):
+        with patch.object(wl, "trigger_sip_calls", new=AsyncMock()):
+            r = await client.post("/test-ring", follow_redirects=False)
+        assert r.status_code == 303
+
+    @pytest.mark.asyncio
+    async def test_restart_system(self, client):
+        with patch.object(wl, "async_restart_services", new=AsyncMock()) as rs:
+            r = await client.post("/restart-system", follow_redirects=False)
+        assert r.status_code == 303
+        rs.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_test_ring_while_call_running(self, client):
+        await wl.call_lock.acquire()
+        try:
+            r = await client.post("/test-ring", follow_redirects=False)
+        finally:
+            wl.call_lock.release()
+        assert "already" in r.headers["location"]
+
+    @pytest.mark.asyncio
+    async def test_hangup_endpoint(self, client):
+        fake = MagicMock(connected=True, name="g1")
+        fake.command = AsyncMock(return_value={"ok": True})
+        wl.baresip_clients["g1"] = fake
+        try:
+            r = await client.post("/hangup", follow_redirects=False)
+        finally:
+            wl.baresip_clients.clear()
+        assert r.status_code == 303
+        fake.command.assert_awaited_once_with("hangupall")
+
+    @pytest.mark.asyncio
+    async def test_preview(self, client):
+        feed = os.environ["GIRA_FEED_FILE"]
+        wl._preview_cache.update(t=0.0, data=None)
+        if os.path.exists(feed):
+            os.remove(feed)
+        # FFmpeg not delivering -> no picture, and the dashboard shows "no preview"
+        assert (await client.get("/api/preview.jpg")).status_code == 404
+        assert (await client.get("/api/status")).json()["preview"] is False
+        with open(feed, "w") as f:
+            f.write("fps=15.0\nspeed=1.00x\nframes=30\n")
+        r = await client.get("/api/preview.jpg")
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+        assert r.content == b"\xff\xd8jpeg"
+        assert r.headers["content-length"] == "6"
+        assert (await client.get("/api/status")).json()["preview"] is True
+        # stats left over from a dead FFmpeg must not count as live
+        old = os.path.getmtime(feed) - 60
+        os.utime(feed, (old, old))
+        assert (await client.get("/api/preview.jpg")).status_code == 404
+        os.remove(feed)
+
+    @pytest.mark.asyncio
+    async def test_preview_not_grabbed_during_call(self, client):
+        with open(os.environ["GIRA_FEED_FILE"], "w") as f:
+            f.write("fps=15.0\nspeed=1.00x\nframes=30\n")
+        wl._preview_cache.update(t=0.0, data=b"\xff\xd8old")
+        wl.active_session = MagicMock(state="ringing", answered_by=None)
+        try:
+            with patch.object(wl.asyncio, "create_subprocess_exec") as spawn:
+                r = await client.get("/api/preview.jpg")
+            spawn.assert_not_called()
+            assert r.content == b"\xff\xd8old"
+        finally:
+            wl.active_session = None
+            wl._preview_cache.update(t=0.0, data=None)
+            os.remove(os.environ["GIRA_FEED_FILE"])
+
+    @pytest.mark.asyncio
+    async def test_preview_grab_failure(self, client):
+        with open(os.environ["GIRA_FEED_FILE"], "w") as f:
+            f.write("fps=15.0\nspeed=1.00x\nframes=30\n")
+        wl._preview_cache.update(t=0.0, data=None)
+        with patch.dict(os.environ, {"GIRA_PREVIEW_CMD": "false"}):
+            assert (await client.get("/api/preview.jpg")).status_code == 404
+        os.remove(os.environ["GIRA_FEED_FILE"])
+
+    @pytest.mark.asyncio
+    async def test_feed_stats(self, client):
+        p = os.environ["GIRA_FEED_FILE"]
+        with open(p, "w") as f:
+            f.write("fps=14.9\nspeed=1.00x\nframes=300\n")
+        feed = (await client.get("/api/status")).json()["feed"]
+        assert feed == {"fps": 14.9, "speed": 1.0, "target": 15, "slow": False}
+        with open(p, "w") as f:      # live RTSP: speed a bit below 1.0x is normal
+            f.write("fps=14.9\nspeed=0.86x\nframes=300\n")
+        assert (await client.get("/api/status")).json()["feed"]["slow"] is False
+        with open(p, "w") as f:
+            f.write("fps=0.8\nspeed=0.06x\nframes=30\n")
+        assert (await client.get("/api/status")).json()["feed"]["slow"] is True
+        old = os.path.getmtime(p) - 60
+        os.utime(p, (old, old))
+        assert (await client.get("/api/status")).json()["feed"] is None
+        os.remove(p)
+
+    @pytest.mark.asyncio
+    async def test_api_status_call_state(self, client):
+        session = MagicMock(state="talking", answered_by="g2")
+        wl.active_session = session
+        d = (await client.get("/api/status")).json()
+        wl.active_session = None
+        assert d["call"] == {"state": "talking", "answered_by": "g2"}
+
+
+@pytest.mark.asyncio
+async def test_fps_change_restarts_ffmpeg_and_baresip(client):
+    data = dict(FORM, VIDEO_FPS="25")
+    with patch.object(wl, "async_restart_services", new=AsyncMock()) as rs:
+        await client.post("/update-config", data=data, follow_redirects=False)
+    rs.assert_awaited_once_with(["ffmpeg_loopback", "baresip_g1", "baresip_g2"])
+    assert wl.cached_config["VIDEO_FPS"] == "25"
+
+
+# ---------------------------------------------------------------- Protect integration
+class FakeProtect:
+    instances = []
+
+    def __init__(self, host, key, scheme="https"):
+        self.host, self.key = host, key
+        self.closed = False
+        FakeProtect.instances.append(self)
+
+    async def get_rtsp_url(self, cam, quality="low"):
+        return f"rtsp://192.168.30.1:7447/Alias-{quality}"
+
+    async def list_cameras(self):
+        return [{"id": "bbbbbbbbbbbb", "name": "Garden", "state": "CONNECTED", "hasSpeaker": False,
+                 "hasMic": True, "hasPackageCamera": False},
+                {"id": "aaaaaaaaaaaa", "name": "G6 Entry", "state": "CONNECTED", "hasSpeaker": True,
+                 "hasMic": True, "hasPackageCamera": True}]
+
+    async def close(self):
+        self.closed = True
+
+
+API_FORM = FORM
+
+
+class TestProtectIntegration:
+    @pytest.mark.asyncio
+    async def test_stream_fetched_when_quality_changes(self, client):
+        with patch.object(wl, "ProtectClient", FakeProtect), \
+             patch.object(wl, "async_restart_services", new=AsyncMock()) as rs:
+            r = await client.post("/update-config", data=dict(FORM, PROTECT_STREAM_QUALITY="high"),
+                                  follow_redirects=False)
+        assert "high%20quality%20stream%20fetched" in r.headers["location"]
+        assert wl.cached_config["UNIFI_RTSP_URL"] == "rtsp://192.168.30.1:7447/Alias-high"
+        rs.assert_awaited_once_with(["ffmpeg_loopback"])
+
+    @pytest.mark.asyncio
+    async def test_stream_kept_when_source_unchanged(self, client):
+        with patch.object(wl, "ProtectClient") as pc, \
+             patch.object(wl, "async_restart_services", new=AsyncMock()):
+            await client.post("/update-config", data=FORM, follow_redirects=False)
+        pc.assert_not_called()
+        assert wl.cached_config["UNIFI_RTSP_URL"] == "rtsp://192.168.1.1:7447/teststream"
+
+    @pytest.mark.asyncio
+    async def test_stream_fetched_on_first_save(self, client):
+        wl.cached_config["UNIFI_RTSP_URL"] = ""
+        with patch.object(wl, "ProtectClient", FakeProtect), \
+             patch.object(wl, "async_restart_services", new=AsyncMock()):
+            await client.post("/update-config", data=FORM, follow_redirects=False)
+        assert wl.cached_config["UNIFI_RTSP_URL"] == "rtsp://192.168.30.1:7447/Alias-medium"
+
+    @pytest.mark.asyncio
+    async def test_protect_error_is_reported_and_nothing_saved(self, client):
+        class Down(FakeProtect):
+            async def get_rtsp_url(self, cam, quality="low"):
+                raise wl.ProtectError("Protect not reachable at 192.168.30.9")
+        with patch.object(wl, "ProtectClient", Down):
+            r = await client.post("/update-config", data=dict(FORM, PROTECT_HOST="192.168.30.9"),
+                                  follow_redirects=False)
+        assert "Validation%20Failed" in r.headers["location"] and not os.path.exists(CONFIG)
+
+    @pytest.mark.asyncio
+    async def test_blank_api_key_keeps_stored_key(self, client):
+        with patch.object(wl, "ProtectClient", FakeProtect), \
+             patch.object(wl, "async_restart_services", new=AsyncMock()):
+            await client.post("/update-config", data=dict(FORM, PROTECT_API_KEY=""),
+                              follow_redirects=False)
+        assert wl.cached_config["PROTECT_API_KEY"] == "abcdefgh12345"
+
+    @pytest.mark.asyncio
+    async def test_protect_settings_are_required(self, client):
+        r = await client.post("/update-config", data=dict(FORM, PROTECT_CAMERA_ID=""),
+                              follow_redirects=False)
+        assert "Validation%20Failed" in r.headers["location"]
+
+    @pytest.mark.asyncio
+    async def test_dead_stream_link_is_replaced(self):
+        """Feed stale + Protect hands out another link -> stored and FFmpeg restarted."""
+        wl.protect_client = FakeProtect("192.168.30.1", "k")
+        try:
+            with patch.object(wl, "async_restart_services", new=AsyncMock()) as rs:
+                assert await wl.refresh_stream_url() is True
+                assert await wl.refresh_stream_url() is False      # now up to date
+        finally:
+            wl.protect_client = None
+        rs.assert_awaited_once_with(["ffmpeg_loopback"])
+        assert "Alias-medium" in open(CONFIG).read()
+        assert wl.cached_config["UNIFI_RTSP_URL"] == "rtsp://192.168.30.1:7447/Alias-medium"
+
+    @pytest.mark.asyncio
+    async def test_stream_link_check_survives_protect_outage(self):
+        class Down(FakeProtect):
+            async def get_rtsp_url(self, cam, quality="low"):
+                raise wl.ProtectError("down")
+        wl.protect_client = Down("192.168.30.1", "k")
+        try:
+            assert await wl.refresh_stream_url() is False
+        finally:
+            wl.protect_client = None
+        assert wl.cached_config["UNIFI_RTSP_URL"] == "rtsp://192.168.1.1:7447/teststream"
+
+    @pytest.mark.asyncio
+    async def test_api_key_never_rendered(self, client):
+        wl.cached_config["PROTECT_API_KEY"] = "supersecretkey99"
+        r = await client.get("/")
+        assert "supersecretkey99" not in r.text and "saved" in r.text
+
+    @pytest.mark.asyncio
+    async def test_camera_list_endpoint_speakers_first(self, client):
+        with patch.object(wl, "ProtectClient", FakeProtect):
+            r = await client.post("/api/protect/cameras",
+                                  data={"host": "192.168.30.1", "api_key": "abcdefgh12345"})
+        assert r.status_code == 200
+        assert [c["name"] for c in r.json()["cameras"]] == ["G6 Entry", "Garden"]
+
+    @pytest.mark.asyncio
+    async def test_camera_list_unexpected_error_is_json(self, client):
+        class Boom(FakeProtect):
+            async def list_cameras(self):
+                raise KeyError("x")
+        with patch.object(wl, "ProtectClient", Boom):
+            r = await client.post("/api/protect/cameras",
+                                  data={"host": "192.168.30.1", "api_key": "abcdefgh12345"})
+        assert r.status_code == 502 and "KeyError" in r.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_camera_list_needs_key(self, client):
+        wl.cached_config["PROTECT_API_KEY"] = ""
+        r = await client.post("/api/protect/cameras", data={"host": "192.168.30.1"})
+        assert r.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_ring_sources_are_deduplicated(self):
+        with patch.object(wl, "trigger_sip_calls", new=AsyncMock()) as trig:
+            assert await wl.request_ring("protect") == "ringing"
+            assert await wl.request_ring("protect") == "duplicate"
+            await asyncio.sleep(0)
+        trig.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_ring_after_a_finished_ring_is_not_swallowed(self):
+        """Visitor rings again a few seconds after the panels stopped ringing."""
+        with patch.object(wl, "trigger_sip_calls", new=AsyncMock()) as trig:
+            assert await wl.request_ring("protect") == "ringing"
+            wl.last_ring_time -= wl.RING_MIN_INTERVAL + 0.1
+            assert await wl.request_ring("protect") == "ringing"
+            await asyncio.sleep(0)
+        assert trig.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_second_press_while_ringing_rings_again(self):
+        await wl.call_lock.acquire()
+        try:
+            wl.active_session = MagicMock(state="ringing")
+            wl.active_session.ring_again.return_value = True
+            assert await wl.request_ring("protect") == "ringing again"
+            wl.active_session.ring_again.return_value = False   # e.g. talking / within 3 s
+            wl.active_session.state = "talking"
+            assert await wl.request_ring("protect") == "busy"
+        finally:
+            wl.call_lock.release()
+            wl.active_session = None
+
+    @pytest.mark.asyncio
+    async def test_talkback_hook_respects_switch(self):
+        with patch.object(wl.talkback, "start", new=AsyncMock()) as st:
+            wl.cached_config.update({"TALKBACK_ENABLED": "false"})
+            await wl._talkback_start("g1")
+            st.assert_not_called()
+            wl.cached_config.update({"TALKBACK_ENABLED": "true", "PROTECT_CAMERA_ID": "aaaaaaaaaaaa",
+                                     "TALKBACK_GAIN_DB": "4"})
+            await wl._talkback_start("g2")
+        assert st.await_args.args[0] == "g2" and st.await_args.args[3] == 4.0
+
+    @pytest.mark.asyncio
+    async def test_status_reports_protect_and_talkback(self, client):
+        d = (await client.get("/api/status")).json()
+        assert d["protect"]["configured"] is True and d["protect"]["events"] == "off"
+        assert d["talkback"]["state"] in ("idle", "off")
+
+    def test_config_export_hides_api_key(self):
+        import subprocess
+        with open(CONFIG, "w") as f:
+            f.write("PROTECT_API_KEY='topsecret123'\nCALLER_ID_NAME='Door'\n")
+        out = subprocess.run([sys.executable, os.path.join(os.path.dirname(wl.__file__),
+                              "config_export.py")], capture_output=True, text=True,
+                             env=dict(os.environ)).stdout
+        assert "topsecret123" not in out and "CALLER_ID_NAME=Door" in out
+
+
+@pytest.mark.asyncio
+async def test_video_profile_change_restarts_media(client):
+    with patch.object(wl, "async_restart_services", new=AsyncMock()) as rs:
+        r = await client.post("/update-config", data=dict(FORM, VIDEO_PROFILE="qvga"),
+                              follow_redirects=False)
+    assert r.status_code == 303
+    rs.assert_awaited_once_with(["ffmpeg_loopback", "baresip_g1", "baresip_g2"])
+    assert wl.cached_config["VIDEO_PROFILE"] == "qvga"
+
+
+@pytest.mark.asyncio
+async def test_video_profile_invalid(client):
+    r = await client.post("/update-config", data=dict(FORM, VIDEO_PROFILE="4k"),
+                          follow_redirects=False)
+    assert "Validation%20Failed" in r.headers["location"]
+
+
+def test_config_export_derives_video_size():
+    import subprocess
+    with open(CONFIG, "w") as f:
+        f.write("VIDEO_PROFILE='qvga'\n")
+    out = subprocess.run([sys.executable, os.path.join(os.path.dirname(wl.__file__),
+                          "config_export.py")], capture_output=True, text=True,
+                         env=dict(os.environ)).stdout
+    assert "VIDEO_W=320" in out and "VIDEO_H=240" in out and "VIDEO_BITRATE=256000" in out
+
+
+# ---------------------------------------------------------------- sessions opened on a panel
+def _ev(etype, call_id="c1", param=None):
+    return {"event": True, "class": "call", "type": etype, "id": call_id,
+            "direction": "incoming", "peeruri": "sip:g1@192.168.1.21", "param": param}
+
+
+@pytest_asyncio.fixture
+async def panel_env():
+    client = MagicMock(connected=True)
+    client.command = AsyncMock(return_value={"ok": True})
+    wl.baresip_clients["g1"] = client
+    with patch.object(wl, "_talkback_start", new=AsyncMock()) as start, \
+         patch.object(wl.talkback, "stop", new=AsyncMock()) as stop:
+        yield client, start, stop
+    for call in wl.panel_calls.values():
+        for task in call["tasks"]:
+            task.cancel()
+    wl.baresip_clients.clear()
+    wl.talkback.panel = None
+
+
+class TestPanelSessions:
+    @pytest.mark.asyncio
+    async def test_camera_view_needs_no_talkback(self, panel_env, client):
+        _, start, stop = panel_env
+        await wl.on_baresip_event("g1", _ev("CALL_INCOMING"))
+        await wl.on_baresip_event("g1", _ev("CALL_ESTABLISHED"))
+        d = (await client.get("/api/status")).json()
+        assert d["call"] == {"state": "panel", "answered_by": "g1", "audio": False}
+        await wl.on_baresip_event("g1", _ev("CALL_CLOSED", param="Connection reset by peer"))
+        await asyncio.sleep(0)
+        start.assert_not_awaited()
+        stop.assert_not_awaited()
+        assert not wl.panel_calls
+        assert (await client.get("/api/status")).json()["call"]["state"] == "idle"
+
+    @pytest.mark.asyncio
+    async def test_call_from_panel_opens_and_closes_talkback(self, panel_env):
+        _, start, stop = panel_env
+        await wl.on_baresip_event("g1", _ev("CALL_INCOMING"))
+        await wl.on_baresip_event("g1", _ev("CALL_RTPESTAB", param="video"))
+        start.assert_not_awaited()
+        await wl.on_baresip_event("g1", _ev("CALL_RTPESTAB", param="audio"))
+        await asyncio.sleep(0.01)
+        start.assert_awaited_once_with("g1")
+        assert wl.panel_session() == {"instance": "g1", "audio": True}
+        wl.talkback.panel = "g1"
+        await wl.on_baresip_event("g1", _ev("CALL_CLOSED"))
+        stop.assert_awaited_once()
+        assert not wl.panel_calls
+
+    @pytest.mark.asyncio
+    async def test_hangup_before_talkback_is_up_leaves_nothing_running(self, panel_env):
+        _, start, stop = panel_env
+        await wl.on_baresip_event("g1", _ev("CALL_INCOMING"))
+        await wl.on_baresip_event("g1", _ev("CALL_RTPESTAB", param="audio"))
+        wl.panel_calls.pop("c1")                 # closed while the session was still opening
+        await asyncio.sleep(0.01)
+        start.assert_awaited_once()
+        stop.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_door_speaker_stays_with_a_running_ring_call(self, panel_env):
+        _, start, stop = panel_env
+        wl.active_session = MagicMock(state="talking", answered_by="g2")
+        await wl.on_baresip_event("g1", _ev("CALL_INCOMING"))
+        await wl.on_baresip_event("g1", _ev("CALL_RTPESTAB", param="audio"))
+        await asyncio.sleep(0.01)
+        start.assert_not_awaited()
+        await wl.on_baresip_event("g1", _ev("CALL_CLOSED"))
+        stop.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_session_limit_hangs_up_that_call(self, panel_env):
+        client, _, _ = panel_env
+        await wl.on_baresip_event("g1", _ev("CALL_INCOMING", call_id="abc"))
+        await wl._limit_panel_call("g1", "abc", 0, "session limit reached")
+        client.command.assert_awaited_once_with("hangup", "abc")
+        assert not wl.panel_calls
+
+    @pytest.mark.asyncio
+    async def test_outgoing_ring_calls_are_not_panel_sessions(self, panel_env):
+        await wl.on_baresip_event("g1", dict(_ev("CALL_OUTGOING"), direction="outgoing"))
+        await wl.on_baresip_event("g1", dict(_ev("CALL_RTPESTAB", param="audio"), direction="outgoing"))
+        assert not wl.panel_calls
+
+    @pytest.mark.asyncio
+    async def test_stale_session_is_dropped_when_baresip_restarts(self, panel_env):
+        client, _, _ = panel_env
+        await wl.on_baresip_event("g1", _ev("CALL_INCOMING"))
+        client.connected = False
+        assert wl.panel_session() is None
+        await asyncio.sleep(0.01)
+        assert not wl.panel_calls
+
+    @pytest.mark.asyncio
+    async def test_no_preview_grab_during_panel_session(self, panel_env):
+        await wl.on_baresip_event("g1", _ev("CALL_INCOMING"))
+        wl._preview_cache.update(t=0.0, data=b"\xff\xd8old")
+        try:
+            with patch.object(wl.asyncio, "create_subprocess_exec") as spawn:
+                assert await wl.grab_preview() == b"\xff\xd8old"
+            spawn.assert_not_called()
+        finally:
+            wl._preview_cache.update(t=0.0, data=None)

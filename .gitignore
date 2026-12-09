@@ -1,0 +1,22 @@
+# Runtime data of the container: contains config.env with the Protect API key
+data/
+
+# Local environment files
+.env
+*.env
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+
+# Scratch
+_to_delete/

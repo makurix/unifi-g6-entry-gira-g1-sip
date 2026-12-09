@@ -1,0 +1,565 @@
+{% extends "base.html" %}
+
+{% block title %}Gira G1 Bridge{% endblock %}
+
+{% block extra_css %}
+.container { max-width: 1120px; }
+[hidden] { display: none !important; }
+
+/* Status pill */
+.status-pill { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500;
+  padding: 6px 14px; border-radius: 100px; background: var(--surface); }
+.status-dot { width: 8px; height: 8px; border-radius: 50%; background: #555; flex-shrink: 0; }
+.status-online { color: var(--green); }
+.status-online .status-dot { background: var(--green); box-shadow: 0 0 8px rgba(48,209,88,.5); }
+.status-degraded { color: var(--yellow); }
+.status-degraded .status-dot { background: var(--yellow); box-shadow: 0 0 8px rgba(255,214,10,.4); }
+.status-offline { color: var(--red); }
+.status-offline .status-dot { background: var(--red); }
+
+/* Flash */
+.flash { background: rgba(10,132,255,.12); border: 1px solid rgba(10,132,255,.2); color: var(--accent);
+  font-size: 14px; font-weight: 500; padding: 12px 18px; border-radius: var(--radius-sm); margin-bottom: 24px; }
+.flash-error { background: rgba(255,69,58,.12); border-color: rgba(255,69,58,.25); color: var(--red); }
+
+/* Layout */
+.grid { display: grid; gap: 20px; grid-template-columns: 380px 1fr; align-items: start; }
+.stack { display: flex; flex-direction: column; gap: 20px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 22px; }
+.card-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .6px;
+  color: var(--text-secondary); margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; }
+.card-title small { text-transform: none; letter-spacing: 0; font-weight: 500; color: var(--text-tertiary); }
+
+/* Preview */
+.preview { position: relative; aspect-ratio: {{ video_profiles[config.VIDEO_PROFILE].width if config.VIDEO_PROFILE in video_profiles else 640 }} / {{ video_profiles[config.VIDEO_PROFILE].height if config.VIDEO_PROFILE in video_profiles else 480 }}; border-radius: var(--radius-sm); overflow: hidden;
+  background: #111 repeating-linear-gradient(45deg, #151515 0 10px, #111 10px 20px); }
+.preview img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.preview-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  text-align: center; padding: 16px; font-size: 13px; color: var(--text-tertiary); }
+.preview-badge { position: absolute; left: 10px; top: 10px; font-size: 11px; font-weight: 600; padding: 3px 8px;
+  border-radius: 100px; background: rgba(0,0,0,.6); color: var(--text-secondary); }
+
+/* Call state */
+.call-state { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+.call-icon { width: 40px; height: 40px; border-radius: 12px; display: flex; align-items: center; justify-content: center;
+  background: rgba(255,255,255,.06); color: var(--text-secondary); flex-shrink: 0; }
+.call-idle .call-icon { color: var(--text-secondary); }
+.call-ringing .call-icon { background: rgba(10,132,255,.18); color: var(--accent); animation: ring 1s infinite; }
+.call-talking .call-icon { background: rgba(48,209,88,.18); color: var(--green); }
+@keyframes ring { 0%,100% { transform: rotate(0) } 25% { transform: rotate(-12deg) } 75% { transform: rotate(12deg) } }
+.call-text b { display: block; font-size: 16px; }
+.call-text span { font-size: 13px; color: var(--text-tertiary); }
+.btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+
+/* Buttons */
+.btn-primary { background: var(--accent); }
+.btn-primary:hover { background: var(--accent-hover); }
+.btn-danger { background: rgba(255,69,58,.16); color: var(--red); }
+.btn-danger:hover:not(:disabled) { background: rgba(255,69,58,.26); }
+.btn-ghost { background: none; border: 1px solid var(--border); color: var(--text-secondary); font-weight: 500; font-size: 14px; }
+.btn-ghost:hover { background: var(--surface); color: var(--text); }
+.btn-save { background: linear-gradient(135deg, #30d158 0%, #28a745 100%); width: 100%; }
+.btn-save:hover { filter: brightness(1.1); }
+.btn:disabled { opacity: .4; cursor: not-allowed; }
+.btn:focus-visible, .form-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Component list */
+.comp { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 14px; }
+.comp:last-of-type { border-bottom: none; }
+.comp .name { flex: 1; }
+.comp .state { font-size: 12px; color: var(--text-tertiary); }
+.dot-active { background: var(--green); box-shadow: 0 0 6px rgba(48,209,88,.5); }
+.dot-activating { background: var(--yellow); }
+.dot-failed { background: var(--red); }
+.dot-off { background: #444; }
+
+/* Raspberry Pi load */
+.meter { display: grid; grid-template-columns: 96px 1fr 132px; align-items: center; gap: 10px; padding: 7px 0; font-size: 14px; }
+.meter .bar { height: 6px; border-radius: 3px; background: rgba(255,255,255,.08); overflow: hidden; }
+.meter .bar i { display: block; height: 100%; width: 0; border-radius: 3px; background: var(--green); transition: width .4s; }
+.meter .val { font-size: 12px; color: var(--text-tertiary); text-align: right; font-variant-numeric: tabular-nums; }
+.meter.warn .bar i { background: var(--yellow); }
+.meter.crit .bar i { background: var(--red); }
+.meter.crit .val { color: var(--red); }
+.pi-note { font-size: 12px; color: var(--text-tertiary); margin-top: 10px; line-height: 1.5; }
+.pi-warn { font-size: 13px; color: var(--red); margin-top: 10px; }
+.proc { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-tertiary); padding: 3px 0; font-variant-numeric: tabular-nums; }
+
+/* Form */
+.section { padding-bottom: 22px; margin-bottom: 22px; border-bottom: 1px solid var(--border); }
+.section:last-of-type { border-bottom: none; margin-bottom: 8px; padding-bottom: 0; }
+.section h3 { font-size: 15px; font-weight: 600; margin-bottom: 4px; }
+.section > p { font-size: 13px; color: var(--text-tertiary); margin-bottom: 16px; }
+.form-group { margin-bottom: 16px; }
+.form-group:last-child { margin-bottom: 0; }
+.form-label { display: block; font-size: 13px; font-weight: 500; color: var(--text-secondary); margin-bottom: 6px; }
+.form-label .opt { color: var(--text-tertiary); font-weight: 400; }
+.form-input { width: 100%; padding: 10px 14px; background: rgba(255,255,255,.05); border: 1px solid var(--border);
+  border-radius: var(--radius-xs); color: var(--text); font-family: inherit; font-size: 14px; outline: none;
+  transition: border-color .2s, box-shadow .2s; }
+.form-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(10,132,255,.15); }
+.form-input::placeholder { color: var(--text-tertiary); }
+select.form-input { appearance: none; cursor: pointer; padding-right: 36px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23888' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 14px center; }
+select.form-input option { background: #1c1c1e; color: var(--text); }
+.form-hint { font-size: 12px; color: var(--text-tertiary); margin-top: 5px; }
+.form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+.form-row .form-group { margin-bottom: 0; }
+.input-suffix { position: relative; }
+.input-suffix span { position: absolute; right: 14px; top: 50%; transform: translateY(-50%); font-size: 13px; color: var(--text-tertiary); pointer-events: none; }
+.range-row { display: flex; align-items: center; gap: 14px; }
+.range-row input[type=range] { flex: 1; accent-color: var(--accent); }
+.range-row output { font-variant-numeric: tabular-nums; font-size: 13px; color: var(--text-secondary); min-width: 34px; text-align: right; }
+.checkbox-row { display: flex; align-items: flex-start; gap: 10px; padding: 6px 0; cursor: pointer; }
+.checkbox-row input { width: 18px; height: 18px; accent-color: var(--accent); margin-top: 1px; flex-shrink: 0; }
+.checkbox-row span { font-size: 14px; color: var(--text-secondary); }
+.save-note { font-size: 12px; color: var(--text-tertiary); text-align: center; margin-top: 10px; }
+
+@media (max-width: 900px) {
+  .grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 520px) {
+  .form-row { grid-template-columns: 1fr; }
+  .header { padding: 16px 18px; }
+}
+{% endblock %}
+
+{% block header %}
+<div class="header">
+    <div class="header-title">Gira G1 <span>Bridge</span></div>
+    <div id="status-pill" class="status-pill status-{{ system_status }}" role="status" aria-live="polite">
+        <span class="status-dot"></span>
+        <span id="status-badge">{% if system_status == 'online' %}Online{% elif system_status == 'degraded' %}Degraded{% else %}Offline{% endif %}</span>
+    </div>
+</div>
+{% endblock %}
+
+{% block content %}
+{% if message %}
+<div class="flash {% if 'Failed' in message %}flash-error{% endif %}">{{ message }}</div>
+{% endif %}
+
+<div class="grid">
+    <!-- Left: live -->
+    <div class="stack">
+        <div class="card">
+            <div class="card-title">Door camera <small>as shown on the Gira G1</small></div>
+            <div class="preview">
+                <img id="preview-img" alt="Live preview" hidden>
+                <div id="preview-empty" class="preview-empty">No picture yet – check the Protect settings and the camera.</div>
+                <span class="preview-badge" id="preview-badge" hidden>LIVE · 2 s</span>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-title">Call</div>
+            <div id="call-state" class="call-state call-idle">
+                <div class="call-icon">
+                    <svg class="icon" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.4-1.4A2 2 0 0118 14.2V11a6 6 0 00-4-5.7V5a2 2 0 10-4 0v.3C7.7 6.2 6 8.4 6 11v3.2c0 .5-.2 1-.6 1.4L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"/></svg>
+                </div>
+                <div class="call-text">
+                    <b id="call-title">Idle</b>
+                    <span id="call-sub">{% if last_ring %}Last ring {{ last_ring.time }} · {{ last_ring.outcome }}{% else %}No ring since start{% endif %}</span>
+                </div>
+            </div>
+            <div class="btn-row">
+                <form action="/test-ring" method="post">
+                    <button id="btn-test" type="submit" class="btn btn-primary" style="width:100%">Test ring</button>
+                </form>
+                <form action="/hangup" method="post">
+                    <button id="btn-hangup" type="submit" class="btn btn-danger" style="width:100%" disabled>Hang up</button>
+                </form>
+            </div>
+            <form action="/test-talkback" method="post" style="margin-top:10px">
+                <button id="btn-tone" type="submit" class="btn btn-ghost" style="width:100%">Test door speaker (short tone)</button>
+            </form>
+        </div>
+
+        <div class="card">
+            <div class="card-title">System</div>
+            <div class="comp"><span class="status-dot" id="dot-ffmpeg"></span><span class="name">Camera stream</span><span class="state" id="st-ffmpeg">…</span></div>
+            <div class="comp"><span class="status-dot" id="dot-g1"></span><span class="name">Panel 1</span><span class="state" id="st-g1">…</span></div>
+            <div class="comp"><span class="status-dot" id="dot-g2"></span><span class="name">Panel 2</span><span class="state" id="st-g2">…</span></div>
+            <div class="comp"><span class="status-dot" id="dot-events"></span><span class="name">Protect ring events</span><span class="state" id="st-events">…</span></div>
+            <div class="comp"><span class="status-dot" id="dot-tb"></span><span class="name">Talk to door</span><span class="state" id="st-tb">…</span></div>
+            <div class="btn-row" style="margin-top:14px">
+                <a href="/logs" class="btn btn-ghost">Logs</a>
+                <form action="/restart-system" method="post" onsubmit="return confirm('Restart all services? Calls are not possible for a few seconds.')">
+                    <button type="submit" class="btn btn-ghost" style="width:100%">Restart</button>
+                </form>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-title">Raspberry Pi <small id="pi-sub">load of the whole Pi</small></div>
+            <div class="meter" id="m-cpu"><span>CPU</span><div class="bar"><i></i></div><span class="val">…</span></div>
+            <div class="meter" id="m-core" title="Video encoding mostly runs on one core - a single core at 100 % is a bottleneck even when the total is low."><span>Busiest core</span><div class="bar"><i></i></div><span class="val">…</span></div>
+            <div class="meter" id="m-mem"><span>Memory</span><div class="bar"><i></i></div><span class="val">…</span></div>
+            <div class="meter" id="m-temp" title="The Pi slows itself down from 80-85 °C."><span>Temperature</span><div class="bar"><i></i></div><span class="val">…</span></div>
+            <div class="meter" id="m-disk"><span>Storage</span><div class="bar"><i></i></div><span class="val">…</span></div>
+            <div id="pi-warn" class="pi-warn" hidden></div>
+            <div id="pi-procs" style="margin-top:10px"></div>
+            <div id="pi-peak" class="pi-note"></div>
+        </div>
+    </div>
+
+    <!-- Right: settings -->
+    <div class="card">
+        <div class="card-title">Settings</div>
+        <form action="/update-config" method="post" onsubmit="handleSave(this)">
+
+            <div class="section">
+                <h3>UniFi Protect</h3>
+                <p>Official Protect API: ring events, stream link and two-way audio. Create the key on the console under <b>Integrations → Create New API Key</b>.</p>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label class="form-label" for="phost">Console address</label>
+                        <input id="phost" type="text" name="PROTECT_HOST" value="{{ config.PROTECT_HOST }}"
+                            class="form-input" placeholder="192.168.1.10" spellcheck="false" required>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="pkey">API key</label>
+                        <input id="pkey" type="password" name="PROTECT_API_KEY" value="" autocomplete="off"
+                            class="form-input" placeholder="{% if config.PROTECT_API_KEY %}•••••••• saved{% else %}paste key{% endif %}">
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="pcam">Doorbell camera</label>
+                    <div style="display:flex; gap:10px">
+                        <select id="pcam" name="PROTECT_CAMERA_ID" class="form-input" style="flex:1">
+                            {% if config.PROTECT_CAMERA_ID %}<option value="{{ config.PROTECT_CAMERA_ID }}" selected>Saved camera ({{ config.PROTECT_CAMERA_ID[:8] }}…)</option>{% else %}<option value="">– load cameras –</option>{% endif %}
+                        </select>
+                        <button type="button" class="btn btn-ghost" style="padding:10px 14px" onclick="loadCameras()">Load</button>
+                    </div>
+                    <div class="form-hint" id="pcam-hint">Cameras with a speaker are listed first.</div>
+                </div>
+            </div>
+
+            <div class="section">
+                <h3>Camera &amp; picture</h3>
+                <p>The camera stream is fetched from Protect and re-fetched automatically if its link changes.</p>
+                <div class="form-group">
+                    <label class="form-label" for="squal">Camera stream from Protect</label>
+                    <select id="squal" name="PROTECT_STREAM_QUALITY" class="form-input">
+                        <option value="low" {% if config.PROTECT_STREAM_QUALITY=='low' %}selected{% endif %}>Low (352×480 on the G6 Entry, gets enlarged)</option>
+                        <option value="medium" {% if config.PROTECT_STREAM_QUALITY=='medium' %}selected{% endif %}>Medium (720×960 on the G6 Entry, recommended)</option>
+                        <option value="high" {% if config.PROTECT_STREAM_QUALITY=='high' %}selected{% endif %}>High (no gain on the panel, most CPU load)</option>
+                    </select>
+                    <div class="form-hint">The panel always receives 640×480. Medium is already larger than that, so High only adds load and a little delay.</div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label class="form-label" for="layout">Video layout</label>
+                        <select id="layout" name="VIDEO_LAYOUT" class="form-input" onchange="updateLayoutUi()">
+                            <option value="portrait_face" {% if config.VIDEO_LAYOUT=='portrait_face' %}selected{% endif %}>G6 Entry – face band</option>
+                            <option value="portrait_full" {% if config.VIDEO_LAYOUT=='portrait_full' %}selected{% endif %}>G6 Entry – whole picture</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="fps">Frame rate</label>
+                        <select id="fps" name="VIDEO_FPS" class="form-input">
+                            {% for f in fps_choices %}<option value="{{ f }}" {% if config.VIDEO_FPS|string == f|string %}selected{% endif %}>{{ f }} fps</option>{% endfor %}
+                        </select>
+                    </div>
+                </div>
+                <div class="form-hint" style="margin:-8px 0 16px">Frame rate: use what the G1 requests – see the baresip log line “Set video encoder … fps”.</div>
+                <div class="form-group">
+                    <label class="form-label" for="vprof">Video to the panel</label>
+                    <select id="vprof" name="VIDEO_PROFILE" class="form-input">
+                        {% for key, p in video_profiles.items() %}<option value="{{ key }}" {% if config.VIDEO_PROFILE==key %}selected{% endif %}>{{ p.label }}</option>{% endfor %}
+                    </select>
+                    <div class="form-hint">The 1st-gen G1 (1 GHz single core) decodes VGA or QVGA much faster than larger sizes.</div>
+                </div>
+                <div class="form-group" id="crop-group">
+                    <label class="form-label" for="crop">Face band position</label>
+                    <div class="range-row">
+                        <span class="form-hint" style="margin:0">top</span>
+                        <input type="range" id="crop" name="VIDEO_CROP_TOP" min="0" max="0.5" step="0.01"
+                            value="{{ config.VIDEO_CROP_TOP }}" oninput="cropOut.value=Number(this.value).toFixed(2)">
+                        <span class="form-hint" style="margin:0">low</span>
+                        <output id="cropOut">{{ config.VIDEO_CROP_TOP }}</output>
+                    </div>
+                    <div class="form-hint">Check the preview on the left after saving.</div>
+                </div>
+            </div>
+
+            <div class="section">
+                <h3>Gira G1 panels</h3>
+                <p>Both panels ring at the same time; when one answers, the other stops.</p>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label class="form-label" for="p1">Panel 1 SIP</label>
+                        <input id="p1" type="text" name="G1_PANEL_1_SIP" value="{{ config.G1_PANEL_1_SIP }}" required
+                            class="form-input" placeholder="sip:g1@192.168.1.21" spellcheck="false" pattern="sip:[^\s@]+@[^\s]+">
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="p2">Panel 2 SIP <span class="opt">(optional)</span></label>
+                        <input id="p2" type="text" name="G1_PANEL_2_SIP" value="{{ config.G1_PANEL_2_SIP }}"
+                            class="form-input" placeholder="sip:g1@192.168.1.22" spellcheck="false" pattern="sip:[^\s@]+@[^\s]+">
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="cid">Caller name on the panel</label>
+                    <input id="cid" type="text" name="CALLER_ID_NAME" value="{{ config.CALLER_ID_NAME }}" required maxlength="40"
+                        class="form-input" placeholder="Doorbell">
+                </div>
+            </div>
+
+            <div class="section">
+                <h3>Two-way audio</h3>
+                <p>Door audio goes to the panel; when a panel answers, its microphone is sent to the G6 Entry speaker.</p>
+                <label class="checkbox-row">
+                    <input type="checkbox" name="TALKBACK_ENABLED" value="true" {% if config.TALKBACK_ENABLED=='true' %}checked{% endif %}>
+                    <span>Talk back to the door (G1 microphone → doorbell speaker)</span>
+                </label>
+                <div class="form-group" style="margin-top:12px">
+                    <label class="form-label" for="gain">Door speaker volume</label>
+                    <div class="range-row">
+                        <input type="range" id="gain" name="TALKBACK_GAIN_DB" min="-12" max="15" step="1"
+                            value="{{ config.TALKBACK_GAIN_DB }}" oninput="gainOut.value=(this.value>0?'+':'')+this.value+' dB'">
+                        <output id="gainOut" style="min-width:52px">{{ config.TALKBACK_GAIN_DB }} dB</output>
+                    </div>
+                </div>
+            </div>
+
+            <div class="section">
+                <h3>Call behaviour</h3>
+                <p>Ringing stops when nobody answers; an answered call may last up to the talk limit.</p>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label class="form-label" for="ring">Ring timeout</label>
+                        <div class="input-suffix">
+                            <input id="ring" type="number" name="CALL_DURATION_SEC" value="{{ config.CALL_DURATION_SEC }}" required class="form-input" min="5" max="120">
+                            <span>sec</span>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="talk">Max talk time</label>
+                        <div class="input-suffix">
+                            <input id="talk" type="number" name="MAX_TALK_SEC" value="{{ config.MAX_TALK_SEC }}" required class="form-input" min="30" max="600">
+                            <span>sec</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="section">
+                <h3>Diagnostics</h3>
+                <label class="checkbox-row">
+                    <input type="checkbox" name="DEBUG_LOGGING" value="true" {% if config.DEBUG_LOGGING=='true' %}checked{% endif %}>
+                    <span>Debug logging (SIP traces) – switch off again after troubleshooting</span>
+                </label>
+            </div>
+
+            <button type="submit" class="btn btn-save">Save</button>
+            <div class="save-note">Only the processes affected by a change are restarted.</div>
+        </form>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    const $ = id => document.getElementById(id);
+    const STATE_TXT = { active: 'Running', activating: 'Starting', failed: 'Failed', inactive: 'Stopped', unknown: 'Unknown' };
+    const PILL_TXT = { online: 'Online', degraded: 'Degraded', offline: 'Offline' };
+    const PANEL2 = {{ 'true' if panel2_configured else 'false' }};
+    let failCount = 0, pollTimer = null, previewOn = false;
+
+    function setComp(key, svc, ctrl, configured = true) {
+        const dot = $('dot-' + key), st = $('st-' + key);
+        if (!configured) { dot.className = 'status-dot dot-off'; st.textContent = 'Not configured'; return; }
+        let cls = 'dot-off', txt = STATE_TXT[svc] || svc;
+        if (svc === 'active' && ctrl === false) { cls = 'dot-activating'; txt = 'Starting'; }
+        else if (svc === 'active') cls = 'dot-active';
+        else if (svc === 'activating') cls = 'dot-activating';
+        else if (svc === 'failed') cls = 'dot-failed';
+        dot.className = 'status-dot ' + cls;
+        st.textContent = txt;
+    }
+
+    function setFeed(d) {
+        // live frame rate of the video handed to the panels (measured, not configured)
+        if (d.ffmpeg !== 'active') return;
+        const f = d.feed, st = $('st-ffmpeg');
+        if (!f) { setRow('ffmpeg', 'dot-activating', 'No frames'); st.title = 'FFmpeg runs but delivers no video – see the FFmpeg log.'; return; }
+        const txt = `${f.fps.toFixed(1)} fps`;
+        setRow('ffmpeg', f.slow ? 'dot-failed' : 'dot-active', f.slow ? `Too slow: ${txt}` : txt);
+        st.title = (f.slow ? `Target ${f.target} fps – FFmpeg cannot keep up with the camera stream, the panel gets a slow, stuttering picture.`
+                           : 'Frame rate sent to the panels') + (f.speed != null ? ` (FFmpeg speed ${f.speed.toFixed(2)}×)` : '');
+    }
+
+    function setMeter(id, pct, text, warnAt, critAt) {
+        const m = $(id);
+        if (pct == null) { m.querySelector('.val').textContent = 'n/a'; return; }
+        m.className = 'meter' + (pct >= critAt ? ' crit' : pct >= warnAt ? ' warn' : '');
+        m.querySelector('i').style.width = Math.min(100, Math.max(0, pct)) + '%';
+        m.querySelector('.val').textContent = text;
+    }
+
+    function setPi(d) {
+        const p = d.pi;
+        if (!p) return;
+        setMeter('m-cpu', p.cpu, p.cpu == null ? '…' : `${p.cpu.toFixed(0)} % of ${p.cores} cores`, 60, 85);
+        setMeter('m-core', p.core_max, p.core_max == null ? '…' : `${p.core_max.toFixed(0)} %`, 75, 90);
+        setMeter('m-mem', p.mem_pct, `${(p.mem_used_mb / 1024).toFixed(1)} of ${(p.mem_total_mb / 1024).toFixed(1)} GB`, 80, 90);
+        setMeter('m-temp', p.temp_c == null ? null : p.temp_c, `${p.temp_c} °C`, 70, 80);
+        setMeter('m-disk', p.disk_pct, `${p.disk_free_gb} GB free`, 80, 90);
+        const past = (p.throttled && p.throttled.past.length) ? 'Since boot: ' + p.throttled.past.join(', ') + '.' : '';
+        $('pi-warn').hidden = !p.warnings.length;
+        $('pi-warn').textContent = p.warnings.join(' · ');
+        $('pi-sub').textContent = p.load1 == null ? 'load of the whole Pi' : `load ${p.load1.toFixed(2)}` + (p.swap_used_mb > 50 ? ` · swap ${p.swap_used_mb} MB` : '');
+        $('pi-procs').replaceChildren(...p.procs.map(x => {
+            const row = document.createElement('div'); row.className = 'proc';
+            const a = document.createElement('span'); a.textContent = x.name;
+            const b = document.createElement('span');
+            b.textContent = (x.cpu == null ? '…' : x.cpu.toFixed(0) + ' % of a core') + ' · ' + x.rss_mb + ' MB';
+            row.append(a, b); return row;
+        }));
+        const k = d.last_ring && d.last_ring.peak;
+        $('pi-peak').textContent = (k ? `Peak during the last call: CPU ${k.cpu.toFixed(0)} %, busiest core ${k.core_max.toFixed(0)} %` +
+            (k.temp_c ? `, ${k.temp_c} °C` : '') + (k.fps_min != null ? `, lowest frame rate ${k.fps_min.toFixed(1)} fps.` : '.') : '') + (past ? ' ' + past : '');
+    }
+
+    function setCall(d) {
+        const c = d.call || { state: 'idle' }, box = $('call-state');
+        const panelName = p => p === 'g1' ? 'Panel 1' : p === 'g2' ? 'Panel 2' : p;
+        let cls = 'call-idle', title = 'Idle', sub = 'No ring since start';
+        if (d.last_ring && d.last_ring.time) {
+            sub = `Last ring ${d.last_ring.time} · ${d.last_ring.outcome}` +
+                  (d.last_ring.answered_by ? ` (${panelName(d.last_ring.answered_by)})` : '') +
+                  (d.last_ring.video === false ? ' · without video (no camera picture)' : '') +
+                  (d.last_ring.rings > 1 ? ` · rung ${d.last_ring.rings}×` : '');
+        }
+        if (c.state === 'starting' || c.state === 'ringing') { cls = 'call-ringing'; title = 'Ringing…'; sub = 'Waiting for a panel to answer'; }
+        if (c.state === 'talking') {
+            cls = 'call-talking'; title = 'In call'; sub = 'Answered on ' + panelName(c.answered_by);
+            if (d.talkback && d.talkback.state === 'active') sub += ' · talking to the door';
+            else if (d.talkback && d.talkback.state === 'error') sub += ' · talkback failed';
+        }
+        if (c.state === 'panel') {
+            cls = 'call-talking';
+            title = c.audio ? 'Call from the panel' : 'Camera view';
+            sub = panelName(c.answered_by) + (c.audio ? ' called the door' : ' opened the camera');
+            if (c.audio && d.talkback && d.talkback.state === 'active') sub += ' · talking to the door';
+            else if (c.audio && d.talkback && d.talkback.state === 'error') sub += ' · talkback failed';
+        }
+        box.className = 'call-state ' + cls;
+        $('call-title').textContent = title;
+        $('call-sub').textContent = sub;
+        const busy = c.state !== 'idle' && c.state !== 'done';
+        $('btn-hangup').disabled = !busy;
+        $('btn-test').disabled = busy;
+        return busy;
+    }
+
+    async function poll() {
+        let busy = false;
+        try {
+            const r = await fetch('/api/status', { cache: 'no-store' });
+            const d = await r.json();
+            failCount = 0;
+            const pill = $('status-pill');
+            pill.className = 'status-pill status-' + (PILL_TXT[d.system] ? d.system : 'offline');
+            $('status-badge').textContent = PILL_TXT[d.system] || 'Offline';
+            setComp('ffmpeg', d.ffmpeg);
+            setFeed(d);
+            setPi(d);
+            setComp('g1', d.baresip_g1, d.ctrl_g1);
+            setComp('g2', d.baresip_g2, d.ctrl_g2, PANEL2);
+            busy = setCall(d);
+            setProtect(d);
+            previewOn = !!d.preview;
+        } catch (e) {
+            if (++failCount >= 3) {
+                $('status-pill').className = 'status-pill status-stale';
+                $('status-badge').textContent = 'Connection lost';
+            }
+        }
+        clearTimeout(pollTimer);
+        pollTimer = setTimeout(poll, busy ? 1000 : 3000);
+    }
+
+    function setRow(key, cls, txt) {
+        $('dot-' + key).className = 'status-dot ' + cls;
+        $('st-' + key).textContent = txt;
+    }
+
+    function setProtect(d) {
+        const p = d.protect || {}, t = d.talkback || {};
+        if (!p.configured) setRow('events', 'dot-off', 'Not configured');
+        else if (p.events === 'connected') setRow('events', 'dot-active', 'Live');
+        else if (p.events === 'connecting') setRow('events', 'dot-activating', p.events_error ? 'Retrying' : 'Connecting');
+        else setRow('events', 'dot-off', 'No camera selected');
+        $('st-events').title = p.events_error || '';
+        if (!t.enabled) setRow('tb', 'dot-off', 'Off');
+        else if (!p.configured || !p.camera) setRow('tb', 'dot-off', 'Not configured');
+        else if (t.state === 'active') setRow('tb', 'dot-active', 'Talking');
+        else if (t.state === 'starting') setRow('tb', 'dot-activating', 'Starting');
+        else if (t.state === 'error') setRow('tb', 'dot-failed', 'Error');
+        else setRow('tb', 'dot-active', 'Ready');
+        $('st-tb').title = t.error || '';
+        $('btn-tone').disabled = !(p.configured && p.camera) || (d.call && d.call.state !== 'idle' && d.call.state !== 'done');
+    }
+
+    async function loadCameras() {
+        const hint = $('pcam-hint'), sel = $('pcam');
+        hint.textContent = 'Loading…';
+        const body = new URLSearchParams({ host: $('phost').value.trim(), api_key: $('pkey').value.trim() });
+        try {
+            const r = await fetch('/api/protect/cameras', { method: 'POST', body });
+            const text = await r.text();
+            let d;
+            try { d = JSON.parse(text); }
+            catch (e) { throw new Error('HTTP ' + r.status + ': ' + text.slice(0, 150)); }
+            if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
+            const current = sel.value;
+            sel.innerHTML = '';
+            for (const c of d.cameras) {
+                const o = document.createElement('option');
+                o.value = c.id;
+                o.textContent = c.name + (c.hasSpeaker ? '  🔊' : '') + (c.state && c.state !== 'CONNECTED' ? ' (' + c.state.toLowerCase() + ')' : '');
+                if (c.id === current) o.selected = true;
+                sel.appendChild(o);
+            }
+            hint.textContent = d.cameras.length + ' cameras · 🔊 = has a speaker (needed for talking to the door). Save to apply.';
+        } catch (e) {
+            hint.textContent = 'Error: ' + e.message;
+        }
+    }
+
+    function refreshPreview() {
+        if (document.hidden || !previewOn) return;
+        const img = new Image();
+        img.onload = () => {
+            $('preview-img').src = img.src;
+            $('preview-img').hidden = false; $('preview-badge').hidden = false; $('preview-empty').hidden = true;
+        };
+        img.onerror = () => { $('preview-img').hidden = true; $('preview-badge').hidden = true; $('preview-empty').hidden = false; };
+        img.src = '/api/preview.jpg?t=' + Date.now();
+    }
+
+    function updateLayoutUi() {
+        $('crop-group').hidden = $('layout').value !== 'portrait_face';
+    }
+
+    function handleSave(form) {
+        const btn = form.querySelector('.btn-save');
+        btn.disabled = true; btn.textContent = 'Saving…';
+        setTimeout(() => { btn.disabled = false; btn.textContent = 'Save'; }, 8000);
+    }
+
+    // auto-dismiss flash + clean URL
+    (function () {
+        const flash = document.querySelector('.flash');
+        if (flash) setTimeout(() => { flash.style.opacity = '0'; setTimeout(() => flash.remove(), 300); }, 6000);
+        if (location.search.includes('msg=')) history.replaceState(null, '', location.pathname);
+    })();
+
+    updateLayoutUi();
+    poll().then(refreshPreview);
+    setInterval(refreshPreview, 2000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) { poll(); refreshPreview(); } });
+</script>
+{% endblock %}

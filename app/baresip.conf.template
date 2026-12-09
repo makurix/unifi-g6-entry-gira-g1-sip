@@ -1,0 +1,54 @@
+# Baresip config for Gira G1 panel instance @INSTANCE@ (generated on start)
+module_path		@MODULE_PATH@
+
+# --- SIP -------------------------------------------------------------
+sip_listen		0.0.0.0:@SIP_PORT@
+sip_transports		udp,tcp
+# fixed RTP port range (audio + video) -> one firewall rule: UDP 10000-10199
+rtp_ports		10000-10199
+# Early media (video while the G1 is still ringing) is handled automatically
+# by baresip as soon as the panel answers 183 with SDP.
+
+# --- Audio -----------------------------------------------------------
+# Camera audio from FFmpeg via ALSA loopback (dsnoop "multimic" in /etc/asound.conf)
+audio_source		alsa,multimic
+# Panel microphone -> ALSA loopback substream -> talkback FFmpeg -> G6 Entry speaker
+# (alsa,null when talkback is off or the loopback channel cannot be opened)
+audio_player		@AUDIO_PLAYER@
+# Ringtones/alerts never go to the talkback channel ...
+audio_alert		alsa,null
+# ... and no local ringback tone: baresip would play it on audio_player while the
+# panel rings and then fail to open the same ALSA device for the call (EBUSY).
+ringback_disabled	yes
+# Codecs are limited to what the G1 uses (PCMU, H.264) in the accounts file.
+
+# Hang up if the panel's audio stops for 20 s (panel lost network). Only audio is
+# checked: video is send-only (the G1 has no camera) and never times out.
+rtp_timeout		20
+
+# --- Video -----------------------------------------------------------
+video_source		v4l2,@VIDEO_DEV@
+video_size		@VIDEO_SIZE@
+video_bitrate		@VIDEO_BITRATE@
+video_fps		@VIDEO_FPS@
+# Note: if the panel sends a=framerate in its SDP, baresip encodes at that rate
+# (log line "Set video encoder ... fps") - then set VIDEO_FPS to the same value.
+# IDR keyframe every second -> fast picture on the G1.
+# (baresip hard-codes baseline/ultrafast/zerolatency for libx264)
+avcodec_keyint		1
+
+# --- Console ---------------------------------------------------------
+# no per-call status line every 100 ms in the log
+statmode_default	off
+
+# --- Modules ---------------------------------------------------------
+module			g711.so
+module			alsa.so
+module			v4l2.so
+module			avcodec.so
+module_app		account.so
+module_app		menu.so
+module_app		ctrl_tcp.so
+
+# --- Control (FastAPI bridge talks to this) ---------------------------
+ctrl_tcp_listen		127.0.0.1:@CTRL_PORT@

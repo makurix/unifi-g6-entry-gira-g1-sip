@@ -1,0 +1,530 @@
+{% extends "base.html" %}
+
+{% block title %}Logs — Gira G1 Bridge{% endblock %}
+
+{% block extra_css %}
+/* Back button */
+.back-btn {
+display: flex;
+align-items: center;
+gap: 6px;
+font-size: 14px;
+font-weight: 500;
+color: var(--accent);
+text-decoration: none;
+padding: 6px 14px;
+border-radius: 100px;
+background: var(--surface);
+transition: background 0.2s;
+}
+
+.back-btn:hover {
+background: rgba(255, 255, 255, 0.12);
+}
+
+.container {
+max-width: 1200px;
+}
+
+/* Service cards */
+.services-row {
+display: grid;
+grid-template-columns: repeat(4, 1fr);
+gap: 12px;
+margin-bottom: 24px;
+}
+
+.svc-card {
+display: flex;
+align-items: center;
+gap: 10px;
+background: var(--surface);
+border: 1px solid var(--border);
+border-radius: var(--radius-sm);
+padding: 14px 16px;
+}
+
+.svc-dot {
+width: 10px;
+height: 10px;
+border-radius: 50%;
+flex-shrink: 0;
+}
+
+.svc-dot-active {
+background: var(--green);
+box-shadow: 0 0 8px rgba(48, 209, 88, 0.45);
+}
+
+.svc-dot-failed {
+background: var(--red);
+box-shadow: 0 0 8px rgba(255, 69, 58, 0.45);
+}
+
+.svc-dot-inactive {
+background: #555;
+}
+
+.svc-dot-unknown {
+background: var(--yellow);
+}
+
+.svc-name {
+font-size: 14px;
+font-weight: 600;
+}
+
+.svc-status {
+font-size: 12px;
+color: var(--text-tertiary);
+font-family: 'SF Mono', monospace;
+}
+
+/* Log grid */
+.log-grid {
+display: grid;
+grid-template-columns: 1fr 1fr;
+gap: 16px;
+margin-bottom: 24px;
+}
+
+.log-card {
+background: var(--surface);
+border: 1px solid var(--border);
+border-radius: var(--radius);
+display: flex;
+flex-direction: column;
+height: calc((100vh - 280px) / 2);
+min-height: 250px;
+max-height: 600px;
+overflow: hidden;
+}
+
+/* #17: Log filter input */
+.log-filter-row {
+margin-bottom: 16px;
+}
+
+.log-filter-input {
+width: 100%;
+max-width: 400px;
+padding: 8px 14px;
+background: rgba(255, 255, 255, 0.05);
+border: 1px solid var(--border);
+border-radius: var(--radius-xs);
+color: var(--text);
+font-family: inherit;
+font-size: 13px;
+outline: none;
+transition: border-color 0.2s, box-shadow 0.2s;
+}
+
+.log-filter-input:focus {
+border-color: var(--accent);
+box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.15);
+}
+
+.log-filter-input::placeholder { color: var(--text-tertiary); }
+
+.log-line-hidden { display: none !important; }
+
+.log-header {
+display: flex;
+align-items: center;
+justify-content: space-between;
+padding: 14px 18px;
+border-bottom: 1px solid var(--border);
+}
+
+.log-title {
+font-size: 14px;
+font-weight: 600;
+display: flex;
+align-items: center;
+gap: 8px;
+}
+
+.log-title-dot {
+width: 8px;
+height: 8px;
+border-radius: 50%;
+}
+
+.log-unit {
+font-size: 11px;
+color: var(--text-tertiary);
+font-family: 'SF Mono', monospace;
+}
+
+.log-body {
+flex: 1;
+overflow: auto;
+padding: 14px 18px;
+font-family: 'SF Mono', SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+font-size: 11.5px;
+line-height: 1.6;
+color: rgba(255, 255, 255, 0.7);
+white-space: pre-wrap;
+word-break: break-all;
+}
+
+/* Scrollbar */
+.log-body::-webkit-scrollbar {
+width: 6px;
+}
+
+.log-body::-webkit-scrollbar-track {
+background: transparent;
+}
+
+.log-body::-webkit-scrollbar-thumb {
+background: rgba(255, 255, 255, 0.12);
+border-radius: 3px;
+}
+
+.log-body::-webkit-scrollbar-thumb:hover {
+background: rgba(255, 255, 255, 0.2);
+}
+
+.log-error {
+color: #ff6961;
+background: rgba(255, 69, 58, 0.08);
+display: block;
+}
+
+.log-warning {
+color: #ffd60a;
+}
+
+/* Action bar */
+.action-bar {
+display: flex;
+justify-content: center;
+gap: 10px;
+}
+
+.btn {
+padding: 8px 18px;
+border-radius: 100px;
+font-size: 13px;
+}
+
+.btn-accent {
+background: var(--accent);
+}
+
+.btn-accent:hover {
+background: #409cff;
+}
+
+.btn-muted {
+background: rgba(255, 255, 255, 0.1);
+color: var(--text-secondary);
+}
+
+.btn-muted:hover {
+background: rgba(255, 255, 255, 0.16);
+color: var(--text);
+}
+
+.auto-dot {
+width: 8px;
+height: 8px;
+border-radius: 50%;
+flex-shrink: 0;
+}
+
+.auto-dot-off {
+background: #555;
+}
+
+.auto-dot-on {
+background: var(--green);
+animation: pulse 2s infinite;
+}
+
+@keyframes pulse {
+0%, 100% { opacity: 1; }
+50% { opacity: 0.4; }
+}
+
+@media (max-width: 900px) {
+.services-row {
+grid-template-columns: 1fr 1fr;
+}
+
+.log-grid {
+grid-template-columns: 1fr;
+}
+}
+{% endblock %}
+
+{% block header %}
+<div class="header">
+    <div class="header-title">System <span>Logs</span></div>
+    <a href="/" class="back-btn">
+        <svg class="icon-sm" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18">
+            </path>
+        </svg>
+        Dashboard
+    </a>
+</div>
+{% endblock %}
+
+{% block content %}
+<!-- Service Health -->
+<div class="services-row">
+    <div class="svc-card">
+        <span class="svc-dot svc-dot-{{ status.bridge }}" data-svc="bridge"></span>
+        <div>
+            <div class="svc-name">Bridge</div>
+            <div class="svc-status" data-svc-status="bridge">{{ status.bridge }}</div>
+        </div>
+    </div>
+    <div class="svc-card">
+        <span class="svc-dot svc-dot-{{ status.ffmpeg }}" data-svc="ffmpeg"></span>
+        <div>
+            <div class="svc-name">FFmpeg</div>
+            <div class="svc-status" data-svc-status="ffmpeg">{{ status.ffmpeg }}</div>
+        </div>
+    </div>
+    <div class="svc-card">
+        <span class="svc-dot svc-dot-{{ status.baresip_g1 }}" data-svc="baresip_g1"></span>
+        <div>
+            <div class="svc-name">Panel 1</div>
+            <div class="svc-status" data-svc-status="baresip_g1">{{ status.baresip_g1 }}</div>
+        </div>
+    </div>
+    <div class="svc-card">
+        <span class="svc-dot svc-dot-{{ status.baresip_g2 }}" data-svc="baresip_g2"></span>
+        <div>
+            <div class="svc-name">Panel 2</div>
+            <div class="svc-status" data-svc-status="baresip_g2">{{ status.baresip_g2 }}</div>
+        </div>
+    </div>
+</div>
+
+<!-- #17: Log Filter -->
+<div class="log-filter-row">
+    <input type="text" id="logFilter" class="log-filter-input" placeholder="Filter logs (e.g. error, sip, 192.168...)">
+</div>
+
+<!-- Log Windows -->
+<div class="log-grid">
+    <div class="log-card">
+        <div class="log-header">
+            <div class="log-title"><span class="log-title-dot" style="background:var(--accent)"></span>Bridge
+                </div>
+            <span class="log-unit">bridge</span>
+        </div>
+        <pre class="log-body" data-log="bridge">{{ logs.bridge }}</pre>
+    </div>
+    <div class="log-card">
+        <div class="log-header">
+            <div class="log-title"><span class="log-title-dot" style="background:#bf5af2"></span>FFmpeg</div>
+            <span class="log-unit">ffmpeg_loopback</span>
+        </div>
+        <pre class="log-body" data-log="ffmpeg">{{ logs.ffmpeg }}</pre>
+    </div>
+    <div class="log-card">
+        <div class="log-header">
+            <div class="log-title"><span class="log-title-dot" style="background:var(--green)"></span>SIP Panel
+                1</div>
+            <span class="log-unit">baresip_g1</span>
+        </div>
+        <pre class="log-body" data-log="baresip_g1">{{ logs.baresip_g1 }}</pre>
+    </div>
+    <div class="log-card">
+        <div class="log-header">
+            <div class="log-title"><span class="log-title-dot" style="background:var(--yellow)"></span>SIP Panel
+                2</div>
+            <span class="log-unit">baresip_g2</span>
+        </div>
+        <pre class="log-body" data-log="baresip_g2">{{ logs.baresip_g2 }}</pre>
+    </div>
+</div>
+
+<!-- Actions -->
+<div class="action-bar">
+    <button onclick="copyAllLogs()" id="copyBtn" class="btn btn-accent">
+        <svg class="icon-sm" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 012-2h2a2 2 0 012 2m0 0h2a2 2 0 012 2v3m2 4H10m0 0l3-3m-3 3l3 3">
+            </path>
+        </svg>
+        <span id="copyBtnText">Copy All</span>
+    </button>
+    <button onclick="refreshLogs()" class="btn btn-muted">
+        <svg class="icon-sm" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15">
+            </path>
+        </svg>
+        Refresh
+    </button>
+    <button onclick="toggleAutoRefresh()" class="btn btn-muted">
+        <span id="autoRefreshDot" class="auto-dot auto-dot-off"></span>
+        <span id="autoRefreshText">Auto-Refresh</span>
+    </button>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    // Clipboard helper with fallback for plain HTTP (navigator.clipboard requires HTTPS)
+    function copyText(text) {
+        if (navigator.clipboard && window.isSecureContext) {
+            return navigator.clipboard.writeText(text);
+        }
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (e) { /* ignore */ }
+        document.body.removeChild(ta);
+        return Promise.resolve();
+    }
+
+    function esc(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+    // Wrap each line in a span for filtering
+    function highlightLog(text) {
+        return text.split('\n').map(line => {
+            const l = line.toLowerCase();
+            let cls = '';
+            if (l.includes('error') || l.includes('failed') || l.includes('could not')) cls = ' log-error';
+            else if (l.includes('warning') || l.includes('warn')) cls = ' log-warning';
+            return '<span class="log-line' + cls + '">' + esc(line) + '</span>';
+        }).join('\n');
+    }
+
+    const VALID_SVC_STATUSES = ['active', 'inactive', 'failed', 'unknown'];
+    const STATUS_KEYS = ['bridge', 'ffmpeg', 'baresip_g1', 'baresip_g2'];
+
+    // Initial highlight + scroll to bottom
+    document.querySelectorAll('pre.log-body').forEach(pre => {
+        pre.innerHTML = highlightLog(pre.textContent);
+        pre.scrollTop = pre.scrollHeight;
+    });
+
+    // Update status dots
+    function updateServiceStatus(statusData) {
+        STATUS_KEYS.forEach(key => {
+            const dot = document.querySelector(`[data-svc="${key}"]`);
+            const label = document.querySelector(`[data-svc-status="${key}"]`);
+            const val = statusData[key];
+            if (dot && val && VALID_SVC_STATUSES.includes(val)) {
+                dot.className = 'svc-dot svc-dot-' + val;
+                if (label) label.textContent = val;
+            }
+        });
+    }
+
+    // Update log bodies (full replace or append for incremental)
+    function updateLogBodies(logsData, append) {
+        document.querySelectorAll('pre.log-body').forEach(pre => {
+            const key = pre.dataset.log;
+            const text = logsData[key];
+            if (text === undefined || text === '') return;
+            const wasAtBottom = (pre.scrollHeight - pre.scrollTop - pre.clientHeight) < 30;
+            if (append) {
+                pre.innerHTML += '\n' + highlightLog(text);
+            } else {
+                pre.innerHTML = highlightLog(text);
+            }
+            if (wasAtBottom) pre.scrollTop = pre.scrollHeight;
+            applyFilter();  // Re-apply active filter
+        });
+    }
+
+    // Fetch-based log refresh (fallback when SSE is off)
+    async function refreshLogs() {
+        try {
+            const r = await fetch('/api/logs');
+            const d = await r.json();
+            if (d.logs) updateLogBodies(d.logs, false);
+            if (d.status) updateServiceStatus(d.status);
+        } catch (e) { console.error('Log refresh failed:', e); }
+    }
+
+    // #2: SSE-based live streaming
+    let eventSource = null;
+
+    function startSSE() {
+        if (eventSource) return;
+        eventSource = new EventSource('/api/logs/stream');
+        eventSource.onmessage = (event) => {
+            try {
+                const d = JSON.parse(event.data);
+                if (d.status) updateServiceStatus(d.status);
+                if (d.logs) updateLogBodies(d.logs, !d.full);
+            } catch (e) { console.error('SSE parse error:', e); }
+        };
+        eventSource.onerror = () => {
+            // SSE reconnects automatically; no action needed
+        };
+    }
+
+    function stopSSE() {
+        if (eventSource) { eventSource.close(); eventSource = null; }
+    }
+
+    function copyAllLogs() {
+        const sections = ['Bridge', 'FFmpeg', 'SIP Panel 1', 'SIP Panel 2'];
+        const pres = document.querySelectorAll('pre.log-body');
+        let out = '=== Gira G1 Bridge \u2014 System Logs ===\nTimestamp: ' + new Date().toISOString() + '\n\n';
+        pres.forEach((p, i) => { out += '--- ' + sections[i] + ' ---\n' + p.textContent.trim() + '\n\n'; });
+        copyText(out).then(() => {
+            document.getElementById('copyBtnText').textContent = 'Copied!';
+            setTimeout(() => document.getElementById('copyBtnText').textContent = 'Copy All', 2000);
+        }).catch(() => {
+            document.getElementById('copyBtnText').textContent = 'Copy failed';
+            setTimeout(() => document.getElementById('copyBtnText').textContent = 'Copy All', 2000);
+        });
+    }
+
+    // #14: Auto-refresh with SSE, persisted in localStorage
+    let autoActive = false;
+    function toggleAutoRefresh() {
+        const dot = document.getElementById('autoRefreshDot');
+        const txt = document.getElementById('autoRefreshText');
+        if (autoActive) {
+            stopSSE();
+            autoActive = false;
+            dot.className = 'auto-dot auto-dot-off';
+            txt.textContent = 'Auto-Refresh';
+            localStorage.setItem('autoRefresh', 'off');
+        } else {
+            startSSE();
+            autoActive = true;
+            dot.className = 'auto-dot auto-dot-on';
+            txt.textContent = 'Live';
+            localStorage.setItem('autoRefresh', 'on');
+        }
+    }
+
+    // Restore auto-refresh preference from localStorage
+    if (localStorage.getItem('autoRefresh') === 'on') {
+        toggleAutoRefresh();
+    }
+
+    // #17: Client-side log filtering
+    function applyFilter() {
+        const query = (document.getElementById('logFilter').value || '').toLowerCase();
+        document.querySelectorAll('pre.log-body .log-line').forEach(span => {
+            if (!query) {
+                span.classList.remove('log-line-hidden');
+            } else {
+                span.classList.toggle('log-line-hidden', !span.textContent.toLowerCase().includes(query));
+            }
+        });
+    }
+
+    document.getElementById('logFilter').addEventListener('input', applyFilter);
+
+    // Clean up SSE on page leave
+    window.addEventListener('beforeunload', stopSSE);
+</script>
+{% endblock %}

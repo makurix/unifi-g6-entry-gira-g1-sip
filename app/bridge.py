@@ -1,0 +1,1105 @@
+"""
+UniFi (G6 Entry) -> Gira G1 SIP video bridge
+
+FastAPI app: listens for ring events on the UniFi Protect API, rings the
+Gira G1 panels through two baresip instances (ctrl_tcp), serves the dashboard
+and controls the other processes through supervisord.
+"""
+import asyncio
+import http.client
+import json
+import logging
+import os
+import re
+import shlex
+import socket
+import subprocess
+import time
+import xmlrpc.client
+from contextlib import asynccontextmanager
+from urllib.parse import quote
+
+from dotenv import dotenv_values, set_key
+from fastapi import BackgroundTasks, Depends, FastAPI, Form, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field, field_validator
+
+from baresip_ctrl import BaresipClient
+from call_manager import Panel, RingSession
+from protect_api import ProtectClient, ProtectError, RingListener
+from settings import CONFIG_FILE, DEFAULTS, STREAM_QUALITIES, VERSION, VIDEO_LAYOUTS, VIDEO_PROFILES, clean
+from sysstats import SysStats
+from talkback import Talkback
+
+# -------------------------------------------------------------------
+# Paths & constants
+# -------------------------------------------------------------------
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR = os.getenv("GIRA_LOG_DIR", "/data/logs")
+SUPERVISOR_CONF = os.getenv("GIRA_SUPERVISOR_CONF", "/etc/supervisor/gira.conf")
+SUPERVISOR_SOCK = os.getenv("GIRA_SUPERVISOR_SOCK", "/run/supervisor/supervisor.sock")
+PREVIEW_DEVICE = os.getenv("GIRA_PREVIEW_DEVICE", "/dev/video98")
+PREVIEW_MAX_AGE = 1.5   # s - several dashboards polling share one grab
+FEED_FILE = os.getenv("GIRA_FEED_FILE", "/run/gira/feed.stats")
+STALE_SEC = 10     # FFmpeg updates the feed stats every 2 s
+
+
+def _fresh(path: str) -> bool:
+    try:
+        return time.time() - os.path.getmtime(path) < STALE_SEC
+    except OSError:
+        return False
+
+
+def read_feed_stats() -> dict | None:
+    """Current frame rate/speed of the video FFmpeg feeds to the panels, or None."""
+    if not _fresh(FEED_FILE):
+        return None
+    try:
+        with open(FEED_FILE) as f:
+            kv = dict(line.strip().split("=", 1) for line in f if "=" in line)
+        fps = float(kv.get("fps", "0"))
+        speed = kv.get("speed", "")
+        speed_f = float(speed.rstrip("x")) if speed.rstrip("x").replace(".", "", 1).isdigit() else None
+    except (OSError, ValueError):
+        return None
+    target = _to_int(cached_config.get("VIDEO_FPS"), 15)
+    # Only the delivered frame rate counts. FFmpeg's "speed" is an average since
+    # start (incl. the RTSP connect time), so a live stream sits slightly below 1.0x.
+    slow = fps < target * 0.8
+    return {"fps": fps, "speed": speed_f, "target": target, "slow": slow}
+
+RING_MIN_INTERVAL = 3           # s - presses this close after a finished ring are ignored
+STREAM_CHECK_INTERVAL = 30      # s - how often a dead camera stream is re-checked
+STATUS_CACHE_TTL = 2.0
+SSE_POLL_INTERVAL = 3.0
+LOG_TAIL_BYTES = 256 * 1024
+ALLOWED_SERVICES = frozenset({"ffmpeg_loopback", "baresip_g1", "baresip_g2", "bridge"})
+LOG_SERVICES = ["bridge", "ffmpeg_loopback", "baresip_g1", "baresip_g2"]
+LOG_KEYS = ["bridge", "ffmpeg", "baresip_g1", "baresip_g2"]
+VIDEO_FPS_CHOICES = (10, 15, 20, 25, 30)
+
+# -------------------------------------------------------------------
+# Logging
+# -------------------------------------------------------------------
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("gira-bridge")
+
+# -------------------------------------------------------------------
+# Global state
+# -------------------------------------------------------------------
+call_lock = asyncio.Lock()
+cached_config: dict = {}
+last_ring_result: dict = {}
+_status_cache: tuple[float, dict] | None = None
+baresip_clients: dict[str, BaresipClient] = {}
+active_session: RingSession | None = None
+_bg_tasks: set[asyncio.Task] = set()
+protect_client: ProtectClient | None = None
+ring_listener: RingListener | None = None
+_protect_sig: tuple = ()
+talkback = Talkback()
+sysstats = SysStats(os.path.dirname(CONFIG_FILE) or "/data")
+last_ring_time: float = 0
+PROTECT_SCHEME = os.getenv("GIRA_PROTECT_SCHEME", "https")   # tests use http/ws
+
+
+def spawn(coro) -> asyncio.Task:
+    """create_task that keeps a reference (otherwise the GC may drop the task)."""
+    task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+    return task
+
+
+def _apply_log_level():
+    lvl = logging.DEBUG if cached_config.get("DEBUG_LOGGING") == "true" else logging.INFO
+    for name in ("gira-bridge", "gira-bridge.call", "gira-bridge.ctrl",
+                 "gira-bridge.protect", "gira-bridge.talkback"):
+        logging.getLogger(name).setLevel(lvl)
+
+
+def load_config_to_cache():
+    """Config precedence: config file > process environment > defaults."""
+    global cached_config
+    file_values = dotenv_values(CONFIG_FILE) if os.path.exists(CONFIG_FILE) else {}
+    cfg = {}
+    for key, default in DEFAULTS.items():
+        val = file_values.get(key)
+        if val is None:
+            val = os.getenv(key, default)
+        cfg[key] = (val or "").strip()
+    cfg["DEBUG_LOGGING"] = cfg["DEBUG_LOGGING"].lower()
+    cached_config = clean(cfg)
+    _apply_log_level()
+
+
+def _int_cfg(key: str, fallback: int) -> int:
+    try:
+        return int(cached_config.get(key, fallback))
+    except (TypeError, ValueError):
+        logger.error("Invalid %s in config, using %s", key, fallback)
+        return fallback
+
+
+def _hostport(value: str, default_port: int) -> tuple[str, int]:
+    host, _, port = value.rpartition(":")
+    try:
+        return (host or "127.0.0.1"), int(port)
+    except ValueError:
+        return value or "127.0.0.1", default_port
+
+
+load_config_to_cache()
+
+templates = Jinja2Templates(directory=os.path.join(APP_DIR, "templates"))
+
+
+# -------------------------------------------------------------------
+# Baresip event routing
+# -------------------------------------------------------------------
+async def on_baresip_event(instance: str, msg: dict):
+    if msg.get("class") == "call":
+        logger.debug("%s event %s dir=%s peer=%s param=%s", instance, msg.get("type"),
+                     msg.get("direction"), msg.get("peeruri"), msg.get("param"))
+        if msg.get("direction") == "incoming":
+            await on_panel_call_event(instance, msg)
+    session = active_session
+    if session is not None:
+        session.push_event(instance, msg)
+
+
+# -------------------------------------------------------------------
+# Sessions opened on a panel: camera view (video only) or "call the door"
+# (video + audio). Baresip answers them by itself; the bridge adds the
+# talk-back to the door speaker and a time limit.
+# -------------------------------------------------------------------
+PANEL_SESSION_MAX_SEC = 600          # hard limit, also for a forgotten camera view
+panel_calls: dict[str, dict] = {}    # call id -> {"instance", "audio", "tasks"}
+
+
+def panel_session() -> dict | None:
+    """The running panel session (if any) for the dashboard."""
+    for call_id, call in list(panel_calls.items()):
+        client = baresip_clients.get(call["instance"])
+        if client is None or not client.connected:
+            spawn(_close_panel_call(call_id))      # baresip restarted: no CALL_CLOSED will come
+            continue
+        return {"instance": call["instance"], "audio": call["audio"]}
+    return None
+
+
+async def _close_panel_call(call_id: str) -> None:
+    call = panel_calls.pop(call_id, None)
+    if call is None:
+        return
+    me = asyncio.current_task()
+    for task in call["tasks"]:
+        if task is not me:
+            task.cancel()
+    # during a ring call the door speaker belongs to the panel that answered
+    ring_talking = active_session is not None and active_session.state == "talking"
+    if call["audio"] and talkback.panel == call["instance"] and not ring_talking:
+        await talkback.stop()
+
+
+async def _limit_panel_call(instance: str, call_id: str, after: float, why: str) -> None:
+    await asyncio.sleep(after)
+    if call_id not in panel_calls:
+        return
+    logger.info("%s: %s - ending the session opened on the panel.", instance, why)
+    client = baresip_clients.get(instance)
+    try:
+        if client is not None:
+            await client.command("hangup", call_id)
+    except Exception as e:
+        logger.debug("%s: hangup of panel session failed: %s", instance, e)
+    await _close_panel_call(call_id)       # also when baresip no longer answers
+
+
+async def _panel_talkback(instance: str, call_id: str) -> None:
+    await _talkback_start(instance)
+    if call_id not in panel_calls:         # the panel hung up while the session was opening
+        await talkback.stop()
+
+
+async def on_panel_call_event(instance: str, msg: dict) -> None:
+    call_id, etype = msg.get("id"), msg.get("type")
+    if not call_id:
+        return
+    if etype == "CALL_INCOMING":
+        logger.info("%s: session opened on the panel.", instance)
+        panel_calls[call_id] = {"instance": instance, "audio": False, "tasks": [
+            spawn(_limit_panel_call(instance, call_id, PANEL_SESSION_MAX_SEC, "session limit reached"))]}
+    elif etype == "CALL_RTPESTAB" and msg.get("param") == "audio":
+        call = panel_calls.get(call_id)
+        # audio from the panel = somebody talks; a plain camera view sends none
+        if call and not call["audio"] and active_session is None:
+            call["audio"] = True
+            logger.info("%s: the panel talks to the door.", instance)
+            call["tasks"].append(spawn(_limit_panel_call(
+                instance, call_id, _int_cfg("MAX_TALK_SEC", 180), "talk limit reached")))
+            call["tasks"].append(spawn(_panel_talkback(instance, call_id)))
+    elif etype == "CALL_CLOSED" and call_id in panel_calls:
+        logger.info("%s: panel session ended (%s).", instance, msg.get("param"))
+        await _close_panel_call(call_id)
+
+
+# -------------------------------------------------------------------
+# CSRF protection (dashboard forms)
+# -------------------------------------------------------------------
+async def require_same_origin(request: Request):
+    origin = request.headers.get("origin")
+    if origin is not None:
+        host = request.headers.get("host", "")
+        origin_host = origin.replace("https://", "").replace("http://", "").rstrip("/")
+        if origin_host != host:
+            logger.warning("CSRF check failed: origin=%r host=%r", origin, host)
+            raise HTTPException(status_code=403, detail="CSRF check failed: origin mismatch")
+
+
+# -------------------------------------------------------------------
+# Lifespan
+# -------------------------------------------------------------------
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    for name, key, port in (("g1", "BARESIP_1_CTRL", 4444), ("g2", "BARESIP_2_CTRL", 4445)):
+        host, p = _hostport(cached_config.get(key, ""), port)
+        client = BaresipClient(name, host, p, on_event=on_baresip_event)
+        client.start()
+        baresip_clients[name] = client
+    await apply_protect_config()
+    spawn(stream_watchdog())
+    logger.info("Gira G1 bridge %s running.", VERSION)
+    yield
+    if active_session is not None:      # never leave a panel ringing without a supervisor
+        logger.info("Shutting down during a call - hanging up.")
+        await _hangup_all(list(baresip_clients.values()))
+    for task in list(_bg_tasks):
+        task.cancel()
+    await talkback.stop()
+    await _shutdown_protect()
+    for client in baresip_clients.values():
+        await client.stop()
+    baresip_clients.clear()
+
+
+# -------------------------------------------------------------------
+# UniFi Protect Integration API (ring events, RTSP URL, talkback)
+# -------------------------------------------------------------------
+def protect_ready() -> bool:
+    return bool(cached_config.get("PROTECT_HOST") and cached_config.get("PROTECT_API_KEY"))
+
+
+async def _shutdown_protect():
+    global protect_client, ring_listener
+    if ring_listener:
+        await ring_listener.stop()
+        ring_listener = None
+    if protect_client:
+        await protect_client.close()
+        protect_client = None
+
+
+async def apply_protect_config():
+    """(Re)create the API client and the ring-event listener after a config change."""
+    global protect_client, ring_listener, _protect_sig
+    sig = (cached_config.get("PROTECT_HOST"), cached_config.get("PROTECT_API_KEY"),
+           cached_config.get("PROTECT_CAMERA_ID"))
+    if sig == _protect_sig and (protect_client or not protect_ready()):
+        return
+    _protect_sig = sig
+    await _shutdown_protect()
+    if not protect_ready():
+        return
+    protect_client = ProtectClient(cached_config["PROTECT_HOST"], cached_config["PROTECT_API_KEY"],
+                                   scheme=PROTECT_SCHEME)
+    if cached_config.get("PROTECT_CAMERA_ID"):
+        ring_listener = RingListener(cached_config["PROTECT_HOST"],
+                                     cached_config["PROTECT_API_KEY"],
+                                     cached_config["PROTECT_CAMERA_ID"],
+                                     on_ring=lambda item: request_ring("protect"),
+                                     scheme="wss" if PROTECT_SCHEME == "https" else "ws")
+        ring_listener.start()
+
+
+async def _talkback_start(instance: str):
+    if cached_config.get("TALKBACK_ENABLED") != "true":
+        return
+    try:
+        gain = float(cached_config.get("TALKBACK_GAIN_DB", "0"))
+    except ValueError:
+        gain = 0.0
+    # GIRA_TALKBACK_INPUT: FFmpeg input override, only for integration tests without ALSA
+    test_input = os.getenv("GIRA_TALKBACK_INPUT", "").split() or None
+    await talkback.start(instance, protect_client, cached_config.get("PROTECT_CAMERA_ID", ""),
+                         gain, input_args=test_input)
+
+
+app = FastAPI(title="UniFi to Gira G1 Bridge", version=VERSION, lifespan=lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)
+
+
+# -------------------------------------------------------------------
+# Camera stream link: fetched from Protect and repaired automatically
+# -------------------------------------------------------------------
+def _store_config(values: dict[str, str]) -> None:
+    os.makedirs(os.path.dirname(CONFIG_FILE) or ".", exist_ok=True)
+    if not os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, "w"):
+            pass
+        os.chmod(CONFIG_FILE, 0o600)
+    for key, value in values.items():
+        set_key(CONFIG_FILE, key, value)
+
+
+async def refresh_stream_url() -> bool:
+    """Ask Protect for the stream link; if it differs from the stored one
+    (stream re-created, camera re-adopted, ...) store it and restart FFmpeg."""
+    if not (protect_client and cached_config.get("PROTECT_CAMERA_ID")):
+        return False
+    try:
+        url = await protect_client.get_rtsp_url(cached_config["PROTECT_CAMERA_ID"],
+                                                cached_config["PROTECT_STREAM_QUALITY"])
+    except ProtectError as e:
+        logger.debug("Stream link check failed: %s", e)
+        return False
+    if url == cached_config.get("UNIFI_RTSP_URL"):
+        return False
+    logger.warning("Protect handed out a new camera stream link - restarting the camera stream.")
+    await asyncio.to_thread(_store_config, {"UNIFI_RTSP_URL": url})
+    await asyncio.to_thread(load_config_to_cache)
+    await async_restart_services(["ffmpeg_loopback"])
+    return True
+
+
+async def stream_watchdog():
+    """While FFmpeg delivers no picture, check whether the stream link is still valid."""
+    while True:
+        await asyncio.sleep(STREAM_CHECK_INTERVAL)
+        try:
+            if not _fresh(FEED_FILE) and not call_lock.locked():
+                await refresh_stream_url()
+        except Exception:
+            logger.exception("stream watchdog failed")
+
+
+# -------------------------------------------------------------------
+# supervisord: status via XML-RPC on the unix socket, restart via supervisorctl
+# -------------------------------------------------------------------
+_SUPERVISOR_STATE_MAP = {
+    "RUNNING": "active",
+    "STARTING": "activating",
+    "BACKOFF": "failed",
+    "FATAL": "failed",
+    "EXITED": "failed",
+    "STOPPED": "inactive",
+    "STOPPING": "inactive",
+}
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str):
+        super().__init__("localhost", timeout=3)
+        self._path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(3)
+        self.sock.connect(self._path)
+
+
+class _UnixTransport(xmlrpc.client.Transport):
+    def __init__(self, path: str):
+        super().__init__()
+        self._path = path
+
+    def make_connection(self, host):
+        return _UnixHTTPConnection(self._path)
+
+
+def _supervisor_states_sync() -> dict[str, str]:
+    proxy = xmlrpc.client.ServerProxy("http://localhost", transport=_UnixTransport(SUPERVISOR_SOCK))
+    return {p["name"]: _SUPERVISOR_STATE_MAP.get(p["statename"], "unknown")
+            for p in proxy.supervisor.getAllProcessInfo()}
+
+
+def parse_supervisor_status(output: str) -> dict[str, str]:
+    """Parse `supervisorctl status` text (fallback path)."""
+    result = {}
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            result[parts[0]] = _SUPERVISOR_STATE_MAP.get(parts[1], "unknown")
+    return result
+
+
+async def _supervisorctl(*args: str, timeout: float = 15.0) -> tuple[int, str]:
+    proc = await asyncio.create_subprocess_exec(
+        "supervisorctl", "-c", SUPERVISOR_CONF, *args,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    return proc.returncode, out.decode("utf-8", "replace")
+
+
+async def fetch_all_statuses() -> dict[str, str]:
+    global _status_cache
+    now = time.monotonic()
+    if _status_cache and now - _status_cache[0] < STATUS_CACHE_TTL:
+        return _status_cache[1]
+    try:
+        statuses = await asyncio.to_thread(_supervisor_states_sync)
+    except Exception as e:
+        logger.debug("XML-RPC status failed (%s), falling back to supervisorctl", e)
+        try:
+            _, out = await _supervisorctl("status", timeout=5.0)
+            statuses = parse_supervisor_status(out)
+        except Exception as e2:
+            logger.error("supervisor status failed: %s", e2)
+            statuses = {}
+    _status_cache = (now, statuses)
+    return statuses
+
+
+def _compute_system_status(ffmpeg: str, g1: str, g2: str) -> str:
+    statuses = [ffmpeg, g1, g2]
+    if all(s == "active" for s in statuses):
+        return "online"
+    if all(s != "active" for s in statuses):
+        return "offline"
+    return "degraded"
+
+
+async def get_system_status() -> str:
+    s = await fetch_all_statuses()
+    return _compute_system_status(s.get("ffmpeg_loopback", "unknown"),
+                                  s.get("baresip_g1", "unknown"),
+                                  s.get("baresip_g2", "unknown"))
+
+
+async def async_restart_services(services: list[str]):
+    global _status_cache
+    unknown = [s for s in services if s not in ALLOWED_SERVICES]
+    if unknown:
+        logger.error("Refusing to restart unknown services: %s", unknown)
+        return
+    _status_cache = None
+    if "bridge" in services:
+        # Restarting ourselves: supervisor kills this process, and asyncio would
+        # take the supervisorctl child down with it. Run it fully detached.
+        try:
+            subprocess.Popen(  # noqa: ASYNC220 - must outlive this process, returns at once
+                ["supervisorctl", "-c", SUPERVISOR_CONF, "restart", *services],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            logger.error("Failed to restart services %s: %s", services, e)
+        return
+    try:
+        code, out = await _supervisorctl("restart", *services, timeout=60.0)
+        if code != 0:
+            logger.error("Restart of %s returned %s: %s", services, code, out.strip())
+    except Exception as e:
+        logger.error("Failed to restart services %s: %s", services, e)
+    _status_cache = None
+
+
+# -------------------------------------------------------------------
+# Log files
+# -------------------------------------------------------------------
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]")
+
+
+def strip_ansi(text: str) -> str:
+    """baresip colours its errors with ANSI escapes - unreadable in the browser."""
+    return _ANSI_RE.sub("", text)
+
+
+def _read_tail(path: str, lines: int) -> str:
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - LOG_TAIL_BYTES))
+        data = f.read().decode("utf-8", "replace")
+    return "\n".join(data.splitlines()[-lines:])
+
+
+def read_service_log(service_name: str, lines: int = 200,
+                     after_cursor: str | None = None) -> tuple[str, str | None]:
+    """Return (text, cursor). Cursor = '<inode>:<offset>'. If the file was
+    rotated or truncated since the cursor, the tail is returned again."""
+    path = os.path.join(LOG_DIR, f"{service_name}.log")
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return ("" if after_cursor else "No logs available.", None)
+    cursor = f"{st.st_ino}:{st.st_size}"
+    try:
+        if after_cursor:
+            ino, _, off = after_cursor.partition(":")
+            if ino == str(st.st_ino) and off.isdigit() and int(off) <= st.st_size:
+                with open(path, "rb") as f:
+                    f.seek(int(off))
+                    text = f.read(LOG_TAIL_BYTES).decode("utf-8", "replace").rstrip("\n")
+                return strip_ansi(text), cursor
+        text = strip_ansi(_read_tail(path, lines))
+        return (text or ("" if after_cursor else "No logs available.")), cursor
+    except OSError as e:
+        return f"Error reading log: {e}", None
+
+
+async def fetch_service_logs(service_name: str, lines: int = 200,
+                             after_cursor: str | None = None) -> tuple[str, str | None]:
+    return await asyncio.to_thread(read_service_log, service_name, lines, after_cursor)
+
+
+async def _fetch_all_logs_and_status(cursors: dict[str, str] | None = None):
+    cur = cursors or {}
+    log_pairs = await asyncio.gather(
+        *(fetch_service_logs(s, after_cursor=cur.get(k)) for s, k in zip(LOG_SERVICES, LOG_KEYS, strict=True))
+    )
+    statuses = await fetch_all_statuses()
+    logs = {k: pair[0] for k, pair in zip(LOG_KEYS, log_pairs, strict=True)}
+    new_cursors = {k: pair[1] for k, pair in zip(LOG_KEYS, log_pairs, strict=True) if pair[1]}
+    status = {k: statuses.get(s, "unknown") for s, k in zip(LOG_SERVICES, LOG_KEYS, strict=True)}
+    return logs, status, new_cursors
+
+
+# -------------------------------------------------------------------
+# Ringing
+# -------------------------------------------------------------------
+async def request_ring(source: str) -> str:
+    """Entry for ring events.
+
+    Pressed again while the panels still ring -> ring them anew (the G1 plays its
+    ringtone only once per call). Pressed again during a conversation -> ignored.
+    """
+    global last_ring_time
+    if call_lock.locked():
+        session = active_session
+        if session is not None and session.ring_again():
+            return "ringing again"
+        state = session.state if session is not None else "starting"
+        logger.info("Ring from %s ignored (%s)", source,
+                    "conversation running" if state == "talking" else "pressed again within seconds")
+        return "busy"
+    now = time.monotonic()
+    if now - last_ring_time < RING_MIN_INTERVAL:
+        logger.info("Ring from %s ignored (second press within %ss)", source, RING_MIN_INTERVAL)
+        return "duplicate"
+    last_ring_time = now
+    logger.info("Doorbell ring via %s", source)
+    spawn(trigger_sip_calls())
+    return "ringing"
+
+
+async def trigger_sip_calls():
+    global active_session, last_ring_result
+    if call_lock.locked():
+        logger.warning("Call sequence already active. Dropping duplicate.")
+        return
+    async with call_lock:
+        panels = [
+            Panel("g1", cached_config.get("G1_PANEL_1_SIP", ""), baresip_clients.get("g1")),
+            Panel("g2", cached_config.get("G1_PANEL_2_SIP", ""), baresip_clients.get("g2")),
+        ]
+        panels = [p for p in panels if p.uri and p.client is not None]
+        if not panels:
+            logger.warning("No SIP targets configured. Skipping call.")
+            return
+        ring_timeout = _int_cfg("CALL_DURATION_SEC", 30)
+        max_talk = _int_cfg("MAX_TALK_SEC", 180)
+        # Camera stream down: ring anyway, as an audio call. (Baresip would wait
+        # for a frame that never comes and could not end the call.)
+        with_video = _fresh(FEED_FILE)
+        if not with_video:
+            logger.warning("No camera picture available - ringing without video.")
+        session = RingSession(panels, ring_timeout, max_talk,
+                              on_answered=_talkback_start, on_finished=talkback.stop,
+                              with_video=with_video)
+        active_session = session
+        peak = {"cpu": 0.0, "core_max": 0.0, "temp_c": 0.0, "fps_min": None}
+        watcher = spawn(_watch_load(peak))
+        try:
+            result = await asyncio.wait_for(session.run(), timeout=ring_timeout + max_talk + 30)
+            logger.info("Ring finished: outcome=%s answered_by=%s duration=%ss setup=%dms rings=%d",
+                        result.outcome, result.answered_by, result.duration_sec, result.setup_ms,
+                        result.rings)
+            last_ring_result = {"outcome": result.outcome, "answered_by": result.answered_by,
+                                "duration_sec": result.duration_sec, "rings": result.rings,
+                                "setup_ms": result.setup_ms, "video": with_video,
+                                "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+            stuck = result.unresponsive
+        except TimeoutError:
+            logger.error("Ring sequence timed out — forcing hangup.")
+            stuck = await _hangup_all([p.client for p in panels])
+        except Exception:
+            logger.exception("Ring sequence failed — forcing hangup.")
+            stuck = await _hangup_all([p.client for p in panels])
+        finally:
+            active_session = None
+            watcher.cancel()
+            if last_ring_result:
+                last_ring_result["peak"] = peak
+    if stuck:
+        # connected but not answering = hanging baresip -> only a restart helps
+        logger.error("Baresip %s does not respond - restarting it.", ", ".join(stuck))
+        await async_restart_services([f"baresip_{name}" for name in stuck])
+
+
+async def _watch_load(peak: dict) -> None:
+    """Record the highest load of the Pi while a call runs (the only busy phase)."""
+    while True:
+        s = await asyncio.to_thread(sysstats.sample) or {}
+        for key in ("cpu", "core_max", "temp_c"):
+            peak[key] = max(peak[key], s.get(key) or 0.0)
+        feed = read_feed_stats()
+        if feed:
+            peak["fps_min"] = min(feed["fps"], peak["fps_min"] if peak["fps_min"] is not None
+                                  else feed["fps"])
+        await asyncio.sleep(2)
+
+
+async def _hangup_all(clients: list[BaresipClient]) -> list[str]:
+    """Hang up everywhere; returns the instances whose baresip did not answer."""
+    stuck = []
+    for c in clients:
+        if not c.connected:
+            continue
+        try:
+            await c.command("hangupall")
+        except TimeoutError:
+            stuck.append(c.name)
+        except Exception as e:
+            logger.debug("hangupall on %s failed: %s", c.name, e)
+    return stuck
+
+
+# -------------------------------------------------------------------
+# Routes
+# -------------------------------------------------------------------
+@app.get("/health")
+async def health():
+    """Container health: the web app runs and controls the baresip of panel 1."""
+    g1 = baresip_clients.get("g1")
+    sip = bool(g1 and g1.connected)
+    events = bool(ring_listener and ring_listener.connected)
+    body = {"status": "ok" if sip else "sip control down", "sip": sip, "ring_events": events}
+    return JSONResponse(body, status_code=200 if sip else 503)
+
+
+def _call_state() -> dict:
+    s = active_session
+    if s is not None:
+        return {"state": s.state, "answered_by": s.answered_by}
+    p = panel_session()
+    if p is not None:                      # camera view / call started on a panel
+        return {"state": "panel", "answered_by": p["instance"], "audio": p["audio"]}
+    return {"state": "idle", "answered_by": None}
+
+
+@app.get("/api/status")
+async def api_status():
+    s = await fetch_all_statuses()
+    ffmpeg = s.get("ffmpeg_loopback", "unknown")
+    g1 = s.get("baresip_g1", "unknown")
+    g2 = s.get("baresip_g2", "unknown")
+    return {
+        "ffmpeg": ffmpeg,
+        "baresip_g1": g1,
+        "baresip_g2": g2,
+        "ctrl_g1": bool(baresip_clients.get("g1") and baresip_clients["g1"].connected),
+        "ctrl_g2": bool(baresip_clients.get("g2") and baresip_clients["g2"].connected),
+        "call": _call_state(),
+        "last_ring": last_ring_result,
+        "preview": _fresh(FEED_FILE),
+        "feed": read_feed_stats(),
+        "pi": await asyncio.to_thread(sysstats.sample),
+        "protect": {
+            "configured": protect_ready(),
+            "camera": bool(cached_config.get("PROTECT_CAMERA_ID")),
+            "events": ("off" if not ring_listener else
+                       "connected" if ring_listener.connected else "connecting"),
+            "events_error": ring_listener.last_error if ring_listener else "",
+        },
+        "talkback": {"enabled": cached_config.get("TALKBACK_ENABLED") == "true",
+                     "state": talkback.state, "error": talkback.last_error,
+                     "panel": talkback.panel},
+        "system": _compute_system_status(ffmpeg, g1, g2),
+    }
+
+
+_preview_cache: dict = {"t": 0.0, "data": None}
+_preview_lock = asyncio.Lock()
+
+
+def _preview_cmd() -> list[str]:
+    custom = os.getenv("GIRA_PREVIEW_CMD")          # tests only
+    if custom:
+        return shlex.split(custom)
+    return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "v4l2", "-i", PREVIEW_DEVICE, "-frames:v", "1",
+            "-q:v", "7", "-f", "mjpeg", "pipe:1"]
+
+
+async def grab_preview() -> bytes | None:
+    """One frame from the virtual camera, i.e. exactly what panel 1 receives.
+
+    Grabbed on demand (only while a dashboard is open) instead of being a side
+    output of the streaming FFmpeg: a 0.5 fps output there made FFmpeg 7 release
+    the panel video in 2-second bursts. Not grabbed during a call, so nothing
+    else touches the camera device while Baresip streams from it.
+    """
+    cached = _preview_cache["data"]
+    if active_session is not None or panel_session():
+        return cached                      # the camera device is busy: no new grab
+    if cached and time.monotonic() - _preview_cache["t"] < PREVIEW_MAX_AGE:
+        return cached
+    async with _preview_lock:
+        if _preview_cache["data"] and time.monotonic() - _preview_cache["t"] < PREVIEW_MAX_AGE:
+            return _preview_cache["data"]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *_preview_cmd(), stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE)
+        except OSError as e:
+            logger.debug("Preview grab failed to start: %s", e)
+            return None
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=4)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            logger.debug("Preview grab timed out")
+            return None
+        if proc.returncode != 0 or not out.startswith(b"\xff\xd8"):
+            logger.debug("Preview grab failed: %s", err.decode(errors="replace").strip()[-300:])
+            return None
+        _preview_cache.update(t=time.monotonic(), data=out)
+        return out
+
+
+@app.get("/api/preview.jpg")
+async def preview():
+    """Current frame exactly as it is sent to the Gira G1."""
+    if not _fresh(FEED_FILE):          # FFmpeg not delivering -> no "live" picture
+        raise HTTPException(status_code=404, detail="No current preview")
+    data = await grab_preview()
+    if not data:
+        raise HTTPException(status_code=404, detail="No current preview")
+    return Response(content=data, media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.get("/", response_class=HTMLResponse)
+async def dashboard(request: Request, msg: str | None = None):
+    return templates.TemplateResponse(request, "index.html", {
+        "config": cached_config,
+        "message": msg,
+        "system_status": await get_system_status(),
+        "last_ring": last_ring_result,
+        "fps_choices": VIDEO_FPS_CHOICES,
+        "stream_qualities": STREAM_QUALITIES,
+        "video_profiles": VIDEO_PROFILES,
+        "panel2_configured": bool(cached_config.get("G1_PANEL_2_SIP")),
+    })
+
+
+@app.get("/logs", response_class=HTMLResponse)
+async def system_logs(request: Request):
+    logs, status, _ = await _fetch_all_logs_and_status()
+    return templates.TemplateResponse(request, "logs.html", {"logs": logs, "status": status})
+
+
+@app.get("/api/logs")
+async def api_logs(cursors: str | None = Query(None)):
+    cur = {}
+    if cursors:
+        try:
+            cur = json.loads(cursors)
+            if not isinstance(cur, dict):
+                cur = {}
+        except (json.JSONDecodeError, TypeError):
+            cur = {}
+    logs, status, new_cursors = await _fetch_all_logs_and_status(cur or None)
+    return {"logs": logs, "status": status, "cursors": new_cursors}
+
+
+@app.get("/api/logs/stream")
+async def logs_stream(request: Request):
+    async def event_generator():
+        cursors: dict[str, str] = {}
+        logs, status, new_cursors = await _fetch_all_logs_and_status()
+        cursors.update(new_cursors)
+        yield f"data: {json.dumps({'logs': logs, 'status': status, 'full': True})}\n\n"
+        while not await request.is_disconnected():
+            await asyncio.sleep(SSE_POLL_INTERVAL)
+            logs, status, new_cursors = await _fetch_all_logs_and_status(cursors)
+            cursors.update(new_cursors)
+            payload = {"status": status, "full": False}
+            if any(v for v in logs.values()):
+                payload["logs"] = logs
+            yield f"data: {json.dumps(payload)}\n\n"
+    return StreamingResponse(event_generator(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache"})
+
+
+HOST_RE = re.compile(r"^([A-Za-z0-9.\-]{1,253}|\[[0-9a-fA-F:]+\])(:\d{1,5})?$")
+
+
+class ConfigUpdate(BaseModel):
+    PROTECT_HOST: str
+    PROTECT_API_KEY: str
+    PROTECT_CAMERA_ID: str
+    PROTECT_STREAM_QUALITY: str = "medium"
+    G1_PANEL_1_SIP: str
+    G1_PANEL_2_SIP: str
+    CALLER_ID_NAME: str
+    CALL_DURATION_SEC: int = Field(ge=5, le=120)
+    MAX_TALK_SEC: int = Field(ge=30, le=600)
+    VIDEO_LAYOUT: str
+    VIDEO_CROP_TOP: float = Field(ge=0.0, le=0.5)
+    VIDEO_FPS: int
+    VIDEO_PROFILE: str = "vga"
+    TALKBACK_GAIN_DB: float = Field(ge=-12.0, le=15.0)
+
+    @field_validator("PROTECT_HOST")
+    @classmethod
+    def validate_host(cls, v):
+        v = v.strip()
+        if not HOST_RE.match(v):
+            raise ValueError("Console address: IP or hostname without http://")
+        return v
+
+    @field_validator("PROTECT_API_KEY")
+    @classmethod
+    def validate_key(cls, v):
+        v = v.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_\-.]{8,200}", v):
+            raise ValueError("API key missing or contains invalid characters")
+        return v
+
+    @field_validator("PROTECT_CAMERA_ID")
+    @classmethod
+    def validate_camera(cls, v):
+        v = v.strip()
+        if not re.fullmatch(r"[A-Za-z0-9]{6,64}", v):
+            raise ValueError("Pick the doorbell camera (button Load)")
+        return v
+
+    @field_validator("PROTECT_STREAM_QUALITY", "VIDEO_PROFILE", "VIDEO_LAYOUT", "VIDEO_FPS")
+    @classmethod
+    def validate_choice(cls, v, info):
+        allowed = {"PROTECT_STREAM_QUALITY": STREAM_QUALITIES, "VIDEO_PROFILE": tuple(VIDEO_PROFILES),
+                   "VIDEO_LAYOUT": VIDEO_LAYOUTS, "VIDEO_FPS": VIDEO_FPS_CHOICES}[info.field_name]
+        if v not in allowed:
+            raise ValueError(f"must be one of {allowed}")
+        return v
+
+    @field_validator("G1_PANEL_1_SIP", "G1_PANEL_2_SIP")
+    @classmethod
+    def validate_sip(cls, v, info):
+        v = v.strip()
+        if not v and info.field_name == "G1_PANEL_2_SIP":
+            return v                                   # second panel is optional
+        if not v.startswith("sip:") or "@" not in v or " " in v:
+            raise ValueError("Must be a valid SIP URI (e.g. sip:name@192.168.1.100)")
+        return v
+
+    @field_validator("CALLER_ID_NAME")
+    @classmethod
+    def validate_caller_id(cls, v):
+        v = v.strip()
+        if not v or '"' in v or "\n" in v or "\r" in v or len(v) > 40:
+            raise ValueError("Caller name: 1-40 characters, no quotes")
+        return v
+
+
+def _to_int(raw: str, fallback: int) -> int:
+    raw = (raw or "").strip()
+    return int(raw) if raw.lstrip("-").isdigit() else fallback
+
+
+def _to_float(raw: str, fallback: float) -> float:
+    try:
+        return float((raw or "").replace(",", "."))
+    except ValueError:
+        return fallback
+
+
+def _redirect(msg: str) -> RedirectResponse:
+    return RedirectResponse(url=f"/?msg={quote(msg, safe='')}", status_code=303)
+
+
+@app.post("/update-config", dependencies=[Depends(require_same_origin)])
+async def update_config(
+    background_tasks: BackgroundTasks,
+    PROTECT_HOST: str = Form(""),
+    PROTECT_API_KEY: str = Form(""),
+    PROTECT_CAMERA_ID: str = Form(""),
+    PROTECT_STREAM_QUALITY: str = Form("medium"),
+    G1_PANEL_1_SIP: str = Form(""),
+    G1_PANEL_2_SIP: str = Form(""),
+    CALLER_ID_NAME: str = Form(""),
+    CALL_DURATION_SEC: str = Form("30"),
+    MAX_TALK_SEC: str = Form("180"),
+    VIDEO_LAYOUT: str = Form("portrait_face"),
+    VIDEO_CROP_TOP: str = Form("0.15"),
+    VIDEO_FPS: str = Form("15"),
+    VIDEO_PROFILE: str = Form("vga"),
+    TALKBACK_GAIN_DB: str = Form("0"),
+    TALKBACK_ENABLED: str | None = Form(None),
+    DEBUG_LOGGING: str | None = Form(None),
+):
+    try:
+        validated = ConfigUpdate(
+            PROTECT_HOST=PROTECT_HOST,
+            # empty field = keep the stored key (it is never sent to the browser)
+            PROTECT_API_KEY=PROTECT_API_KEY or cached_config.get("PROTECT_API_KEY", ""),
+            PROTECT_CAMERA_ID=PROTECT_CAMERA_ID,
+            PROTECT_STREAM_QUALITY=PROTECT_STREAM_QUALITY,
+            G1_PANEL_1_SIP=G1_PANEL_1_SIP,
+            G1_PANEL_2_SIP=G1_PANEL_2_SIP,
+            CALLER_ID_NAME=CALLER_ID_NAME,
+            CALL_DURATION_SEC=_to_int(CALL_DURATION_SEC, 30),
+            MAX_TALK_SEC=_to_int(MAX_TALK_SEC, 180),
+            VIDEO_LAYOUT=VIDEO_LAYOUT,
+            VIDEO_CROP_TOP=_to_float(VIDEO_CROP_TOP, 0.15),
+            VIDEO_FPS=_to_int(VIDEO_FPS, 15),
+            VIDEO_PROFILE=VIDEO_PROFILE,
+            TALKBACK_GAIN_DB=_to_float(TALKBACK_GAIN_DB, 0.0),
+        )
+    except Exception as e:
+        err_msg = str(e).split("\n")[0][:80]
+        if hasattr(e, "errors"):
+            try:
+                first = e.errors()[0]
+                err_msg = f"{first['loc'][0]}: {first['msg']}"[:100]
+            except Exception:
+                pass
+        return _redirect(f"Validation Failed: {err_msg}")
+
+    old = dict(cached_config)
+    values = {
+        "PROTECT_HOST": validated.PROTECT_HOST,
+        "PROTECT_API_KEY": validated.PROTECT_API_KEY,
+        "PROTECT_CAMERA_ID": validated.PROTECT_CAMERA_ID,
+        "PROTECT_STREAM_QUALITY": validated.PROTECT_STREAM_QUALITY,
+        "UNIFI_RTSP_URL": old.get("UNIFI_RTSP_URL", ""),
+        "G1_PANEL_1_SIP": validated.G1_PANEL_1_SIP,
+        "G1_PANEL_2_SIP": validated.G1_PANEL_2_SIP,
+        "CALLER_ID_NAME": validated.CALLER_ID_NAME,
+        "CALL_DURATION_SEC": str(validated.CALL_DURATION_SEC),
+        "MAX_TALK_SEC": str(validated.MAX_TALK_SEC),
+        "VIDEO_LAYOUT": validated.VIDEO_LAYOUT,
+        "VIDEO_CROP_TOP": f"{validated.VIDEO_CROP_TOP:.2f}",
+        "VIDEO_FPS": str(validated.VIDEO_FPS),
+        "VIDEO_PROFILE": validated.VIDEO_PROFILE,
+        "TALKBACK_GAIN_DB": f"{validated.TALKBACK_GAIN_DB:g}",
+        "TALKBACK_ENABLED": "true" if TALKBACK_ENABLED else "false",
+        "DEBUG_LOGGING": "true" if DEBUG_LOGGING else "false",
+    }
+
+    # The camera stream link comes from Protect. Ask again whenever the source
+    # changed or no link is stored yet (first save).
+    note = ""
+    source_keys = ("PROTECT_HOST", "PROTECT_API_KEY", "PROTECT_CAMERA_ID", "PROTECT_STREAM_QUALITY")
+    if not values["UNIFI_RTSP_URL"] or any(old.get(k, "") != values[k] for k in source_keys):
+        client = ProtectClient(validated.PROTECT_HOST, validated.PROTECT_API_KEY, scheme=PROTECT_SCHEME)
+        try:
+            values["UNIFI_RTSP_URL"] = await client.get_rtsp_url(validated.PROTECT_CAMERA_ID,
+                                                                 validated.PROTECT_STREAM_QUALITY)
+            note = f" · {validated.PROTECT_STREAM_QUALITY} quality stream fetched from Protect"
+        except ProtectError as e:
+            return _redirect(f"Validation Failed: {e}")
+        finally:
+            await client.close()
+
+    changed = {k: v for k, v in values.items() if old.get(k, "") != v}
+    await asyncio.to_thread(_store_config, changed)
+    await asyncio.to_thread(load_config_to_cache)
+    await apply_protect_config()
+
+    # restart only the processes whose input changed (every restart = no calls for ~3 s)
+    restart = []
+    if {"UNIFI_RTSP_URL", "VIDEO_LAYOUT", "VIDEO_CROP_TOP", "VIDEO_FPS", "VIDEO_PROFILE",
+            "DEBUG_LOGGING"} & set(changed):
+        restart.append("ffmpeg_loopback")
+    if {"CALLER_ID_NAME", "VIDEO_FPS", "VIDEO_PROFILE", "TALKBACK_ENABLED",
+            "DEBUG_LOGGING"} & set(changed):
+        restart += ["baresip_g1", "baresip_g2"]
+    if restart:
+        background_tasks.add_task(async_restart_services, restart)
+        msg = "Settings saved - restarting " + " ".join(restart)
+    elif changed:
+        msg = "Settings saved"
+    else:
+        msg = "No changes"
+    return _redirect(msg + note)
+
+
+@app.post("/api/protect/cameras", dependencies=[Depends(require_same_origin)])
+async def protect_cameras(host: str = Form(""), api_key: str = Form("")):
+    """Camera list for the dashboard picker. Empty key = use the stored key."""
+    host = host.strip() or cached_config.get("PROTECT_HOST", "")
+    api_key = api_key.strip() or cached_config.get("PROTECT_API_KEY", "")
+    if not host or not api_key:
+        raise HTTPException(status_code=400, detail="Console address and API key required")
+    if not HOST_RE.match(host):
+        raise HTTPException(status_code=400, detail="Invalid console address")
+    client = ProtectClient(host, api_key, scheme=PROTECT_SCHEME)
+    try:
+        cams = await client.list_cameras()
+    except ProtectError as e:
+        logger.warning("Camera list failed: %s", e)
+        raise HTTPException(status_code=502, detail=str(e)) from e
+    except Exception as e:  # never answer with a bare 500 page
+        logger.exception("Camera list failed unexpectedly")
+        raise HTTPException(status_code=502, detail=f"{type(e).__name__}: {e}") from e
+    finally:
+        await client.close()
+    cams.sort(key=lambda c: (not c["hasSpeaker"], c["name"].lower()))
+    return {"cameras": cams}
+
+
+@app.post("/test-talkback", dependencies=[Depends(require_same_origin)])
+async def test_talkback():
+    if call_lock.locked():
+        return _redirect("A call is running")
+    if not (protect_client and cached_config.get("PROTECT_CAMERA_ID")):
+        return _redirect("Validation Failed: set up the Protect API and camera first")
+    try:
+        gain = float(cached_config.get("TALKBACK_GAIN_DB", "0"))
+    except ValueError:
+        gain = 0.0
+    ok = await talkback.test_tone(protect_client, cached_config["PROTECT_CAMERA_ID"], gain)
+    if ok:
+        return _redirect("Test tone sent to the door speaker")
+    return _redirect(f"Validation Failed: talkback - {talkback.last_error}")
+
+
+@app.post("/test-ring", dependencies=[Depends(require_same_origin)])
+async def test_ring():
+    if call_lock.locked():
+        return RedirectResponse(url="/?msg=A+call+is+already+running", status_code=303)
+    spawn(trigger_sip_calls())
+    return RedirectResponse(url="/?msg=Test+ring+started", status_code=303)
+
+
+@app.post("/hangup", dependencies=[Depends(require_same_origin)])
+async def hangup():
+    """Abort a running ring/call (e.g. after a test ring)."""
+    stuck = await _hangup_all(list(baresip_clients.values()))
+    if stuck:
+        spawn(async_restart_services([f"baresip_{name}" for name in stuck]))
+        return _redirect(f"Validation Failed: baresip {' '.join(stuck)} did not answer - restarting it")
+    return RedirectResponse(url="/?msg=Hung+up", status_code=303)
+
+
+@app.post("/restart-system", dependencies=[Depends(require_same_origin)])
+async def restart_system(background_tasks: BackgroundTasks):
+    background_tasks.add_task(async_restart_services,
+                              ["ffmpeg_loopback", "baresip_g1", "baresip_g2", "bridge"])
+    return RedirectResponse(url="/?msg=Services+restarting", status_code=303)

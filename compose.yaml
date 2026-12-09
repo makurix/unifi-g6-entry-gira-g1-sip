@@ -1,0 +1,30 @@
+# UniFi G6 Entry -> Gira G1 SIP video bridge (Docker Compose / Dockge stack)
+# Prerequisite on the host (once): sudo bash host-setup.sh
+services:
+  gira-bridge:
+    build: .
+    image: gira-bridge:local
+    pull_policy: build            # local image - never try to pull it from Docker Hub
+    container_name: gira-bridge
+    restart: unless-stopped
+    # SIP/RTP use many dynamic UDP ports -> host networking is required
+    network_mode: host
+    devices:
+      - /dev/video98:/dev/video98   # v4l2loopback (Panel 1)
+      - /dev/video99:/dev/video99   # v4l2loopback (Panel 2)
+      - /dev/snd:/dev/snd           # ALSA loopback (camera audio)
+    volumes:
+      - ./data:/data                # config.env, logs, generated baresip configs
+    tmpfs:
+      - /run/gira:size=4m           # live feed stats (RAM, spares the SD card)
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - TZ=Europe/Berlin            # your time zone (log timestamps)
+      - WEB_PORT=5000
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

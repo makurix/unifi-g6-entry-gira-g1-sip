@@ -1,0 +1,18 @@
+[tool.ruff]
+line-length = 110
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "I", "ASYNC", "C4", "PIE"]
+ignore = [
+    "ASYNC109",   # explicit timeout parameters are part of the small client API
+    "C408",       # dict(KEY=...) keeps the form/config fixtures readable
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["baresip_ctrl", "bridge", "call_manager", "protect_api", "settings",
+                     "sysstats", "talkback", "fake_protect"]
+
+[tool.ruff.lint.per-file-ignores]
+# tests use small blocking file helpers inside async tests on purpose
+"tests/*" = ["ASYNC", "B017", "E402"]

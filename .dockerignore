@@ -1,0 +1,15 @@
+.git/
+.github/
+data/
+docs/
+tests/
+_to_delete/
+requirements-dev.txt
+pyproject.toml
+pytest.ini
+LICENSE
+*.md
+**/__pycache__/
+**/.pytest_cache/
+**/.ruff_cache/
+**/.DS_Store
