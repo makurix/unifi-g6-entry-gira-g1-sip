@@ -709,6 +709,41 @@ class TestProtectIntegration:
         assert r.status_code == 502 and "KeyError" in r.json()["detail"]
 
     @pytest.mark.asyncio
+    async def test_saved_key_is_never_sent_to_another_address(self, client):
+        """Anyone on the LAN could otherwise point the bridge at their own server."""
+        seen = []
+
+        class Spy(FakeProtect):
+            def __init__(self, host, key, scheme="https"):
+                seen.append((host, key))
+                super().__init__(host, key, scheme)
+
+        with patch.object(wl, "ProtectClient", Spy), \
+             patch.object(wl, "async_restart_services", new=AsyncMock()):
+            r = await client.post("/api/protect/cameras", data={"host": "10.6.6.6"})
+            assert r.status_code == 400 and "API key" in r.json()["detail"]
+            r = await client.post("/update-config",
+                                  data=dict(FORM, PROTECT_HOST="10.6.6.6", PROTECT_API_KEY=""),
+                                  follow_redirects=False)
+            assert "Validation%20Failed" in r.headers["location"]
+            # same console: the saved key is used as before
+            r = await client.post("/api/protect/cameras", data={"host": "192.168.30.1"})
+            assert r.status_code == 200
+        assert seen == [("192.168.30.1", "abcdefgh12345")]
+        assert wl.cached_config["PROTECT_HOST"] == "192.168.30.1"
+
+    @pytest.mark.asyncio
+    async def test_new_address_with_new_key_is_accepted(self, client):
+        with patch.object(wl, "ProtectClient", FakeProtect), \
+             patch.object(wl, "async_restart_services", new=AsyncMock()):
+            r = await client.post("/update-config",
+                                  data=dict(FORM, PROTECT_HOST="192.168.30.9",
+                                            PROTECT_API_KEY="newkey987654"),
+                                  follow_redirects=False)
+        assert "Validation" not in r.headers["location"]
+        assert wl.cached_config["PROTECT_API_KEY"] == "newkey987654"
+
+    @pytest.mark.asyncio
     async def test_camera_list_needs_key(self, client):
         wl.cached_config["PROTECT_API_KEY"] = ""
         r = await client.post("/api/protect/cameras", data={"host": "192.168.30.1"})

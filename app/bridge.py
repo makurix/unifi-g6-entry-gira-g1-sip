@@ -956,8 +956,9 @@ async def update_config(
     try:
         validated = ConfigUpdate(
             PROTECT_HOST=PROTECT_HOST,
-            # empty field = keep the stored key (it is never sent to the browser)
-            PROTECT_API_KEY=PROTECT_API_KEY or cached_config.get("PROTECT_API_KEY", ""),
+            # empty field = keep the saved key (never sent to the browser), but only
+            # for the same console - a new address must not receive the saved key
+            PROTECT_API_KEY=PROTECT_API_KEY or _stored_key_for(PROTECT_HOST.strip()),
             PROTECT_CAMERA_ID=PROTECT_CAMERA_ID,
             PROTECT_STREAM_QUALITY=PROTECT_STREAM_QUALITY,
             G1_PANEL_1_SIP=G1_PANEL_1_SIP,
@@ -1040,13 +1041,25 @@ async def update_config(
     return _redirect(msg + note)
 
 
+def _stored_key_for(host: str) -> str:
+    """The saved API key - but only for the console it was saved for. An address typed
+    into the form must never receive it: it could be a server the typist controls."""
+    if host and host.lower() == cached_config.get("PROTECT_HOST", "").lower():
+        return cached_config.get("PROTECT_API_KEY", "")
+    return ""
+
+
 @app.post("/api/protect/cameras", dependencies=[Depends(require_same_origin)])
 async def protect_cameras(host: str = Form(""), api_key: str = Form("")):
-    """Camera list for the dashboard picker. Empty key = use the stored key."""
+    """Camera list for the dashboard picker. Empty key = the saved key (same console only)."""
     host = host.strip() or cached_config.get("PROTECT_HOST", "")
-    api_key = api_key.strip() or cached_config.get("PROTECT_API_KEY", "")
-    if not host or not api_key:
-        raise HTTPException(status_code=400, detail="Console address and API key required")
+    api_key = api_key.strip() or _stored_key_for(host)
+    if not host:
+        raise HTTPException(status_code=400, detail="Console address required")
+    if not api_key:
+        raise HTTPException(status_code=400, detail="Enter the API key"
+                            + (" for this console address" if cached_config.get("PROTECT_API_KEY")
+                               else ""))
     if not HOST_RE.match(host):
         raise HTTPException(status_code=400, detail="Invalid console address")
     client = ProtectClient(host, api_key, scheme=PROTECT_SCHEME)

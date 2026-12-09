@@ -20,7 +20,7 @@ from protect_api import (  # noqa: E402
 )
 from talkback import Talkback, alsa_capture_device, build_output_args  # noqa: E402
 
-CAM = "66d025b301ebc903e80003ea"
+CAM = "0123456789abcdef01234567"   # made-up id in the format Protect uses
 
 
 def mock_protect(handler):

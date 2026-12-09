@@ -1,4 +1,4 @@
-# Gira G1 Bridge — UniFi G6 Entry doorbell → Gira G1 panels
+# UniFi G6 Entry → Gira G1 over SIP
 
 When someone rings the **UniFi G6 Entry**, this bridge calls your **Gira G1** panels over SIP and shows the live door picture while the panel is still ringing. Whoever answers on the G1 talks to the visitor through the G6 Entry speaker (two-way audio).
 
@@ -77,7 +77,7 @@ panel → door:  Gira G1 mic → PCMU → Baresip → ALSA loopback (one channel
 
 ```bash
 sudo mkdir -p /opt/stacks && cd /opt/stacks
-sudo git clone https://github.com/makurix/gira-g1-bridge.git gira-bridge
+sudo git clone https://github.com/makurix/unifi-g6-entry-gira-g1-sip.git gira-bridge
 cd gira-bridge
 ```
 
