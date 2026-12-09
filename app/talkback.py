@@ -138,8 +138,12 @@ class Talkback:
                 self.state, self.last_error = "error", f"ffmpeg exited ({rc})"
                 logger.error("Talkback ffmpeg exited unexpectedly (code %s)", rc)
 
-    async def stop(self) -> None:
+    async def stop(self, panel: str | None = None) -> None:
+        """Stop talking to the door. With panel: only if that panel still owns the
+        session (a stop queued behind a newer call must not end that call's audio)."""
         async with self._lock:
+            if panel is not None and self.panel != panel:
+                return
             await self._stop_locked()
 
     async def _stop_locked(self) -> None:
@@ -165,10 +169,13 @@ class Talkback:
         tone = ["-re", "-f", "lavfi", "-t", str(seconds), "-i",
                 "sine=frequency=880:sample_rate=8000,volume=0.4"]
         ok = await self.start("g1", client, camera_id, gain_db, input_args=tone)
-        if ok and self._proc:
+        proc = self._proc
+        if ok and proc:
             try:
-                await asyncio.wait_for(self._proc.wait(), seconds + 5)
+                await asyncio.wait_for(proc.wait(), seconds + 5)
             except TimeoutError:
                 pass
-            await self.stop()
+            async with self._lock:
+                if self._proc is proc:      # not if a real call took the speaker meanwhile
+                    await self._stop_locked()
         return ok

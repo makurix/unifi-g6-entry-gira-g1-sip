@@ -26,7 +26,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field, field_validator
 
 from baresip_ctrl import BaresipClient
-from call_manager import Panel, RingSession
+from call_manager import Panel, RingSession, session_time_limit
 from protect_api import ProtectClient, ProtectError, RingListener
 from settings import CONFIG_FILE, DEFAULTS, STREAM_QUALITIES, VERSION, VIDEO_LAYOUTS, VIDEO_PROFILES, clean
 from sysstats import SysStats
@@ -184,7 +184,7 @@ def panel_session() -> dict | None:
     """The running panel session (if any) for the dashboard."""
     for call_id, call in list(panel_calls.items()):
         client = baresip_clients.get(call["instance"])
-        if client is None or not client.connected:
+        if client is None or not client.connected or client.generation != call["gen"]:
             spawn(_close_panel_call(call_id))      # baresip restarted: no CALL_CLOSED will come
             continue
         return {"instance": call["instance"], "audio": call["audio"]}
@@ -204,7 +204,7 @@ async def _close_panel_call(call_id: str) -> None:
     if call["audio"] and talkback.panel == call["instance"] and not ring_talking:
         # in the background: this runs inside baresip's event handler, and stopping
         # FFmpeg can take up to 2 s - command answers from baresip must not wait for it
-        spawn(talkback.stop())
+        spawn(talkback.stop(call["instance"]))
 
 
 async def _limit_panel_call(instance: str, call_id: str, after: float, why: str) -> None:
@@ -224,7 +224,7 @@ async def _limit_panel_call(instance: str, call_id: str, after: float, why: str)
 async def _panel_talkback(instance: str, call_id: str) -> None:
     await _talkback_start(instance)
     if call_id not in panel_calls:         # the panel hung up while the session was opening
-        await talkback.stop()
+        await talkback.stop(instance)
 
 
 async def on_panel_call_event(instance: str, msg: dict) -> None:
@@ -233,7 +233,9 @@ async def on_panel_call_event(instance: str, msg: dict) -> None:
         return
     if etype == "CALL_INCOMING":
         logger.info("%s: session opened on the panel.", instance)
-        panel_calls[call_id] = {"instance": instance, "audio": False, "tasks": [
+        client = baresip_clients.get(instance)
+        panel_calls[call_id] = {"instance": instance, "audio": False,
+                                "gen": getattr(client, "generation", 0), "tasks": [
             spawn(_limit_panel_call(instance, call_id, PANEL_SESSION_MAX_SEC, "session limit reached"))]}
         spawn(stop_preview_grab())          # the panel's call opens the camera device now
     elif etype == "CALL_RTPESTAB" and msg.get("param") == "audio":
@@ -618,7 +620,7 @@ async def request_ring(source: str) -> str:
             return "ringing again"
         state = session.state if session is not None else "starting"
         logger.info("Ring from %s ignored (%s)", source,
-                    "conversation running" if state == "talking" else "pressed again within seconds")
+                    "conversation running" if state == "talking" else "the panels are ringing")
         return "busy"
     now = time.monotonic()
     if now - last_ring_time < RING_MIN_INTERVAL:
@@ -659,7 +661,9 @@ async def trigger_sip_calls():
         peak = {"cpu": 0.0, "core_max": 0.0, "temp_c": 0.0, "fps_min": None}
         watcher = spawn(_watch_load(peak))
         try:
-            result = await asyncio.wait_for(session.run(), timeout=ring_timeout + max_talk + 30)
+            # safety net only: the session ends itself (ring timeout, re-rings, talk limit)
+            result = await asyncio.wait_for(session.run(),
+                                            timeout=session_time_limit(ring_timeout, max_talk))
             logger.info("Ring finished: outcome=%s answered_by=%s duration=%ss setup=%dms rings=%d",
                         result.outcome, result.answered_by, result.duration_sec, result.setup_ms,
                         result.rings)
@@ -674,6 +678,7 @@ async def trigger_sip_calls():
             else:
                 logger.exception("Ring sequence failed — forcing hangup.")
             stuck = await _hangup_all([p.client for p in panels])
+            await talkback.stop()          # the cancelled session could not stop it any more
             last_ring_result = {"outcome": "error", "answered_by": None, "duration_sec": 0,
                                 "rings": getattr(session, "rings", 1), "setup_ms": 0, "video": with_video,
                                 "time": time.strftime("%Y-%m-%d %H:%M:%S")}

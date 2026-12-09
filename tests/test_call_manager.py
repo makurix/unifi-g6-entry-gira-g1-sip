@@ -335,3 +335,31 @@ async def test_ringing_again_restarts_the_ring_timeout(monkeypatch):
 async def test_no_ring_again_before_the_panels_ring():
     s, _, _ = make()
     assert s.ring_again() is False                         # state "starting"
+
+
+@pytest.mark.asyncio
+async def test_ringing_again_is_capped(monkeypatch):
+    import call_manager
+    monkeypatch.setattr(call_manager, "RING_AGAIN_MIN_SEC", 0.05)
+    monkeypatch.setattr(call_manager, "RING_AGAIN_SETTLE", 0.01)
+    monkeypatch.setattr(call_manager, "MAX_RINGS", 3)
+    s, _, _ = make(ring=0.4)
+    accepted = []
+
+    async def prankster():
+        await asyncio.sleep(0.1)
+        for _ in range(6):
+            accepted.append(s.ring_again())
+            await asyncio.sleep(0.1)
+
+    t = asyncio.create_task(prankster())
+    r = await s.run()
+    await t
+    assert r.rings == 3 and accepted.count(True) == 2
+
+
+def test_safety_limit_never_cuts_a_full_session():
+    from call_manager import MAX_RINGS, session_time_limit
+    ring, talk = 30, 180
+    # every possible ring (re-rings restart the ring timeout) plus a full conversation
+    assert session_time_limit(ring, talk) > MAX_RINGS * ring + talk

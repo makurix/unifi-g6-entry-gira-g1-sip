@@ -321,3 +321,33 @@ async def test_test_tone_finishes():
         pass
     sock.close()
     assert ok and n >= 10 and tb.state == "idle"
+
+
+@pytest.mark.asyncio
+async def test_stop_for_another_panel_keeps_the_session():
+    sock = _udp_listener()
+    tb = Talkback()
+    client = FakeTalkbackClient(f"rtp://127.0.0.1:{sock.getsockname()[1]}")
+    assert await tb.start("g2", client, CAM, 0.0, input_args=[
+        "-re", "-f", "lavfi", "-i", "sine=frequency=500:sample_rate=8000"])
+    await tb.stop("g1")                     # late stop of an older g1 session
+    assert tb.state == "active" and tb.panel == "g2"
+    await tb.stop("g2")
+    sock.close()
+    assert tb.state == "idle" and tb.panel is None
+
+
+@pytest.mark.asyncio
+async def test_test_tone_does_not_end_a_call_that_took_the_speaker():
+    sock = _udp_listener()
+    tb = Talkback()
+    client = FakeTalkbackClient(f"rtp://127.0.0.1:{sock.getsockname()[1]}")
+    tone = asyncio.create_task(tb.test_tone(client, CAM, seconds=3))
+    await asyncio.sleep(0.5)
+    # a panel answers a ring while the test tone plays
+    assert await tb.start("g2", client, CAM, 0.0, input_args=[
+        "-re", "-f", "lavfi", "-i", "sine=frequency=500:sample_rate=8000"])
+    await tone
+    assert tb.state == "active" and tb.panel == "g2"
+    await tb.stop()
+    sock.close()

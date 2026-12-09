@@ -90,6 +90,9 @@ class BaresipClient:
         self._active_calls: set[str] = set()
         self._calls_unknown = True
         self._probe_task: asyncio.Task | None = None
+        # +1 per (re)connect: calls seen on an older connection may be gone
+        # (baresip restarted) without a CALL_CLOSED ever arriving
+        self.generation = 0
 
     @property
     def connected(self) -> bool:
@@ -173,6 +176,7 @@ class BaresipClient:
                 continue
 
             self._writer = writer
+            self.generation += 1
             self._calls_unknown = True
             self._active_calls.clear()
             self._connected.set()

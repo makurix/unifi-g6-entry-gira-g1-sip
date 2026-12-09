@@ -47,7 +47,7 @@ Verified on this hardware: ring events from Protect, live video on the panel whi
 - **FFmpeg decodes the camera stream permanently**, so a picture is available the moment someone rings. (The Protect stream only carries a full frame every few seconds; connecting on demand would delay the picture.)
 - **Video for the G1** (first generation: 1 GHz single core): H.264 Baseline, VGA 640x480 or QVGA 320x240, 15 fps, one keyframe per second — the formats Gira and other SIP door station vendors specify.
 - **Both panels ring at once.** When one answers, the other stops; rejecting ends the call immediately.
-- **Ringing again:** if the visitor presses the button again while the panels still ring, they are called anew so the G1 plays its ringtone again (it plays it only once per call). Presses during a conversation are ignored.
+- **Ringing again:** if the visitor presses the button again while the panels still ring, they are called anew so the G1 plays its ringtone again (it plays it only once per call), at most 5 rings in a row. Presses during a conversation are ignored.
 - **Sessions opened on a panel** are answered automatically: the camera button gets the live picture, and calling the door station from the panel additionally opens the door speaker. A camera view ends after 10 minutes at the latest, a call after the talk limit.
 - A container cannot ship kernel modules, so `host-setup.sh` installs the two virtual cameras and the ALSA loopback sound card on the host once.
 

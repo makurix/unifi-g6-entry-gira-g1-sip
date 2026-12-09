@@ -61,6 +61,10 @@ background: var(--red);
 box-shadow: 0 0 8px rgba(255, 69, 58, 0.45);
 }
 
+.svc-dot-activating {
+background: var(--yellow);
+}
+
 .svc-dot-inactive {
 background: #555;
 }
@@ -400,7 +404,8 @@ grid-template-columns: 1fr;
         }).join('\n');
     }
 
-    const VALID_SVC_STATUSES = ['active', 'inactive', 'failed', 'unknown'];
+    const VALID_SVC_STATUSES = ['active', 'activating', 'inactive', 'failed', 'unknown'];
+    const MAX_LINES = 2000;   // per log - a page left open for days must not grow without end
     const STATUS_KEYS = ['bridge', 'ffmpeg', 'baresip_g1', 'baresip_g2'];
 
     // Initial highlight + scroll to bottom
@@ -430,7 +435,14 @@ grid-template-columns: 1fr;
             if (text === undefined || text === '') return;
             const wasAtBottom = (pre.scrollHeight - pre.scrollTop - pre.clientHeight) < 30;
             if (append) {
-                pre.innerHTML += '\n' + highlightLog(text);
+                // append without re-parsing everything shown so far
+                pre.insertAdjacentHTML('beforeend', '\n' + highlightLog(text));
+                let extra = pre.childElementCount - MAX_LINES;
+                while (extra-- > 0) {
+                    const first = pre.firstElementChild;
+                    if (first.nextSibling && first.nextSibling.nodeType === Node.TEXT_NODE) first.nextSibling.remove();
+                    first.remove();
+                }
             } else {
                 pre.innerHTML = highlightLog(text);
             }
@@ -449,7 +461,7 @@ grid-template-columns: 1fr;
         } catch (e) { console.error('Log refresh failed:', e); }
     }
 
-    // #2: SSE-based live streaming
+    // live streaming (server-sent events)
     let eventSource = null;
 
     function startSSE() {
@@ -485,7 +497,7 @@ grid-template-columns: 1fr;
         });
     }
 
-    // #14: Auto-refresh with SSE, persisted in localStorage
+    // auto-refresh on/off, remembered in the browser
     let autoActive = false;
     function toggleAutoRefresh() {
         const dot = document.getElementById('autoRefreshDot');
@@ -510,7 +522,7 @@ grid-template-columns: 1fr;
         toggleAutoRefresh();
     }
 
-    // #17: Client-side log filtering
+    // client-side log filtering
     function applyFilter() {
         const query = (document.getElementById('logFilter').value || '').toLowerCase();
         document.querySelectorAll('pre.log-body .log-line').forEach(span => {
@@ -524,7 +536,12 @@ grid-template-columns: 1fr;
 
     document.getElementById('logFilter').addEventListener('input', applyFilter);
 
-    // Clean up SSE on page leave
+    // Clean up SSE on page leave; pause it while the tab is in the background
+    // (every open stream makes the Pi read the logs every 3 s)
     window.addEventListener('beforeunload', stopSSE);
+    document.addEventListener('visibilitychange', () => {
+        if (!autoActive) return;
+        if (document.hidden) stopSSE(); else startSSE();
+    });
 </script>
 {% endblock %}

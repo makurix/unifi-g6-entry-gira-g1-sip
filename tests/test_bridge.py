@@ -1045,3 +1045,41 @@ async def test_panel_hangup_does_not_block_baresip_events(panel_env):
     gate.set()
     await settle()
     stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_panel_session_is_dropped_after_baresip_reconnects(panel_env):
+    client, _, _ = panel_env
+    client.generation = 1
+    await wl.on_baresip_event("g1", _ev("CALL_INCOMING"))
+    assert wl.panel_session() is not None
+    client.generation = 2                    # baresip restarted, ctrl already reconnected
+    assert wl.panel_session() is None
+    await settle()
+    assert not wl.panel_calls and not wl.call_in_progress()
+
+
+@pytest.mark.asyncio
+async def test_hanging_ring_session_stops_talkback():
+    fake = MagicMock(connected=True)
+    fake.name = "g1"
+    fake.command = AsyncMock(return_value={"ok": True})
+    wl.baresip_clients.update({"g1": fake})
+    wl.cached_config.update({"G1_PANEL_2_SIP": ""})
+
+    class Hangs:
+        def __init__(self, *a, **kw):
+            self.state, self.answered_by, self.rings = "talking", "g1", 1
+
+        async def run(self):
+            await asyncio.sleep(60)
+
+    try:
+        with patch.object(wl, "RingSession", Hangs), \
+             patch.object(wl, "session_time_limit", lambda ring, talk: 0.1), \
+             patch.object(wl.talkback, "stop", new=AsyncMock()) as stop:
+            await wl.trigger_sip_calls()
+    finally:
+        wl.baresip_clients.clear()
+    stop.assert_awaited()                    # never leave the door speaker streaming
+    assert wl.last_ring_result["outcome"] == "error"

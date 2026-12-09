@@ -28,9 +28,17 @@ HANGUP_SETTLE_DELAY = 0.3   # only used when an old session had to be torn down
 RING_AGAIN_MIN_SEC = 3.0    # a visitor hammering the button re-rings at most every 3 s
 RING_AGAIN_SETTLE = 2.0     # max wait for the old calls to close before dialling again
 RING_AGAIN = "_ring_again"  # queue marker (not a baresip instance name)
+MAX_RINGS = 5               # 1 + up to 4 re-rings - a prankster cannot ring for ever
 EARLY_FAIL_SEC = 2.0        # a call that fails this soon, before ringing, is retried once
 EARLY_RETRY_DELAY = 0.3
 SIP_ANSWER_RE = re.compile(r"^[1-6]\d\d\b")   # "486 Busy Here", "603 Decline" = the panel's answer
+
+
+def session_time_limit(ring_timeout: float, max_talk: float) -> float:
+    """Upper bound of RingSession.run(): every ring (incl. re-rings, each with up to
+    ~5 s of hang-up/redial overhead), the conversation and the final hang-up.
+    Only a safety net for a hanging session - it must never cut a normal call."""
+    return MAX_RINGS * (ring_timeout + 5) + max_talk + 30
 
 
 @dataclass
@@ -74,14 +82,17 @@ class RingSession:
         self.rings = 1
         self._last_dial = 0.0
         self._retried: set[str] = set()
+        self._queued_rings = 0
 
     def ring_again(self) -> bool:
         """The visitor pressed the button again. While the panels still ring, ring them
         anew; returns False if that is not possible now (answered, or pressed again
         within RING_AGAIN_MIN_SEC)."""
         now = time.monotonic()
-        if self.state != "ringing" or now - self._last_dial < RING_AGAIN_MIN_SEC:
+        if (self.state != "ringing" or now - self._last_dial < RING_AGAIN_MIN_SEC
+                or self.rings + self._queued_rings >= MAX_RINGS):
             return False
+        self._queued_rings += 1
         self._last_dial = now
         self.events.put_nowait((RING_AGAIN, {}))
         return True
@@ -251,6 +262,7 @@ class RingSession:
     async def _redial(self, active: list[Panel], states: dict) -> None:
         """Hang up the ringing calls and dial every panel again (fresh ringtone)."""
         self.rings += 1
+        self._queued_rings = max(0, self._queued_rings - 1)
         logger.info("Rung again at the door - ringing the panels again.")
         ringing = {p.name for p in active if states[p.name] != "closed"}
         await asyncio.gather(*(self._cmd(p, "hangupall") for p in active))
