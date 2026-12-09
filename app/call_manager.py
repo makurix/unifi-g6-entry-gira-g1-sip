@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -27,6 +28,9 @@ HANGUP_SETTLE_DELAY = 0.3   # only used when an old session had to be torn down
 RING_AGAIN_MIN_SEC = 3.0    # a visitor hammering the button re-rings at most every 3 s
 RING_AGAIN_SETTLE = 2.0     # max wait for the old calls to close before dialling again
 RING_AGAIN = "_ring_again"  # queue marker (not a baresip instance name)
+EARLY_FAIL_SEC = 2.0        # a call that fails this soon, before ringing, is retried once
+EARLY_RETRY_DELAY = 0.3
+SIP_ANSWER_RE = re.compile(r"^[1-6]\d\d\b")   # "486 Busy Here", "603 Decline" = the panel's answer
 
 
 @dataclass
@@ -69,6 +73,7 @@ class RingSession:
         self.answered_by: str | None = None
         self.rings = 1
         self._last_dial = 0.0
+        self._retried: set[str] = set()
 
     def ring_again(self) -> bool:
         """The visitor pressed the button again. While the panels still ring, ring them
@@ -197,6 +202,21 @@ class RingSession:
                         await asyncio.gather(*(self._cmd(o, "hangupall") for o in others))
 
             elif etype == "CALL_CLOSED":
+                reason = msg.get("param", "") or ""
+                if (states[instance] == "dialing" and instance not in self._retried
+                        and time.monotonic() - self._last_dial < EARLY_FAIL_SEC
+                        and not SIP_ANSWER_RE.match(reason)):
+                    # Failed locally before it could ring (e.g. a device briefly busy,
+                    # "Unknown error -16"): one retry costs 0.3 s, a missed ring costs the
+                    # visitor. A SIP answer of the panel (busy, decline) is respected.
+                    self._retried.add(instance)
+                    logger.warning("%s: call failed immediately (%s) - retrying once.", instance,
+                                   reason or "no reason")
+                    await asyncio.sleep(EARLY_RETRY_DELAY)
+                    p = by_name[instance]
+                    if not await self._cmd(p, "dialdir", f"{p.uri} {self.dial_params}"):
+                        states[instance] = "closed"
+                    continue
                 if states[instance] != "closed":
                     logger.info("%s closed the call (%s).", instance,
                                 msg.get("param", "") or "no reason")

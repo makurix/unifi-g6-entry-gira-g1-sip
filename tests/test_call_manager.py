@@ -100,6 +100,34 @@ async def test_all_panels_reject_finishes_early():
     await feeder
     assert r.outcome == "rejected"
     assert loop.time() - t0 < 1.0
+    assert c1.commands.count(("dialdir", "sip:p1@10.0.0.1 audio=sendrecv video=sendonly")) == 1
+
+
+@pytest.mark.asyncio
+async def test_local_failure_right_after_dialing_is_retried_once():
+    s, c1, c2 = make(ring=0.6)
+    feeder = asyncio.create_task(feed(s, [
+        ("g1", ev("CALL_CLOSED", param="Unknown error -16")),   # e.g. camera device busy
+    ]))
+    r = await s.run()
+    await feeder
+    dial = ("dialdir", "sip:p1@10.0.0.1 audio=sendrecv video=sendonly")
+    assert c1.commands.count(dial) == 2
+    assert c2.commands.count(("dialdir", "sip:p2@10.0.0.2 audio=sendrecv video=sendonly")) == 1
+    assert r.outcome == "timeout"                    # g1 rang (again) instead of being lost
+
+
+@pytest.mark.asyncio
+async def test_second_local_failure_is_not_retried():
+    s, c1, c2 = make(ring=1.5)
+    feeder = asyncio.create_task(feed(s, [
+        ("g1", ev("CALL_CLOSED", param="Unknown error -16")),
+        ("g1", ev("CALL_CLOSED", param="Unknown error -16")),
+    ], delay=0.4))
+    r = await s.run()
+    await feeder
+    assert c1.commands.count(("dialdir", "sip:p1@10.0.0.1 audio=sendrecv video=sendonly")) == 2
+    assert r.states["g1"] == "closed"
 
 
 @pytest.mark.asyncio

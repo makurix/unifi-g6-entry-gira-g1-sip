@@ -479,7 +479,8 @@ select.form-input option { background: #1c1c1e; color: var(--text); }
             }
         }
         clearTimeout(pollTimer);
-        pollTimer = setTimeout(poll, busy ? 1000 : 3000);
+        // background tab: poll rarely (every poll costs the Pi a process scan)
+        pollTimer = setTimeout(poll, document.hidden ? 30000 : busy ? 1000 : 3000);
     }
 
     function setRow(key, cls, txt) {

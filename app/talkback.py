@@ -161,7 +161,7 @@ class Talkback:
 
     async def test_tone(self, client: ProtectClient | None, camera_id: str,
                         gain_db: float = 0.0, seconds: float = 1.5) -> bool:
-        """Play a short two-tone chime on the door speaker (setup check)."""
+        """Play a short 880 Hz tone on the door speaker (setup check)."""
         tone = ["-re", "-f", "lavfi", "-t", str(seconds), "-i",
                 "sine=frequency=880:sample_rate=8000,volume=0.4"]
         ok = await self.start("g1", client, camera_id, gain_db, input_args=tone)

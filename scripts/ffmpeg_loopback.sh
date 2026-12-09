@@ -2,7 +2,7 @@
 # -------------------------------------------------------------------
 # RTSP (UniFi Protect) -> v4l2loopback (/dev/video98 + /dev/video99)
 #                      -> ALSA loopback (camera audio)
-#                      -> preview JPEG every 2 s (tmpfs, for the dashboard)
+#                      -> frame-rate stats (tmpfs, for the dashboard)
 # Runs permanently so a call starts with video within ~1 s.
 # Restarts FFmpeg itself (fast, constant backoff) instead of relying on
 # supervisord's growing backoff during long camera outages.
@@ -80,15 +80,18 @@ while true; do
     if [ "$missing" = 1 ]; then sleep 30 & wait $!; continue; fi
 
     VF="$(build_filter)"
+    # -nostats: no "frame=... fps=..." line every 2 s in the log (that is ~40,000
+    # lines a day written to the SD card); the dashboard gets the rate via -progress.
     LOG_LEVEL="warning"
-    [ "${DEBUG_LOGGING:-false}" = "true" ] && LOG_LEVEL="verbose"
+    QUIET=(-nostats)
+    if [ "${DEBUG_LOGGING:-false}" = "true" ]; then LOG_LEVEL="verbose"; QUIET=(); fi
 
     # No low-rate side output (e.g. a 0.5 fps preview) in this process: FFmpeg 7's
     # scheduler keeps all outputs in step, so it would release the panel video in
     # 2-second bursts. The dashboard grabs its preview from /dev/video98 instead.
     GRAPH="[0:v]${VF},setsar=1,fps=${VIDEO_FPS:-15},split=2[v1][v2]"
 
-    echo "Starting FFmpeg: ${PROTECT_STREAM_QUALITY:-low} stream, layout=${VIDEO_LAYOUT:-portrait_face} ${VIDEO_W:-640}x${VIDEO_H:-480}@${VIDEO_FPS:-15} -> $VIDEO_OUT_G1 + $VIDEO_OUT_G2, audio -> $AUDIO_OUT"
+    echo "Starting FFmpeg: ${PROTECT_STREAM_QUALITY:-medium} stream, layout=${VIDEO_LAYOUT:-portrait_face} ${VIDEO_W:-640}x${VIDEO_H:-480}@${VIDEO_FPS:-15} -> $VIDEO_OUT_G1 + $VIDEO_OUT_G2, audio -> $AUDIO_OUT"
     started=$(date +%s)
     # stale stats from the previous run must not look "live"
     rm -f "$FEED_FILE" 2>/dev/null
@@ -101,13 +104,13 @@ while true; do
     # to one CPU core - plenty for the low/medium stream. The high stream needs more
     # than one core: decode on 3 cores instead (costs about 2 frames = 70 ms of delay;
     # the 4th core stays free for the H.264 encoder during a call).
-    if [ "${PROTECT_STREAM_QUALITY:-low}" = "high" ]; then
+    if [ "${PROTECT_STREAM_QUALITY:-medium}" = "high" ]; then
         DEC_ARGS=(-threads 3)
     else
         DEC_ARGS=(-flags low_delay)
     fi
     # -y: never stop at an "overwrite?" prompt on restart
-    ffmpeg -nostdin -y -hide_banner -loglevel "$LOG_LEVEL" "${STATS_ARGS[@]}" \
+    ffmpeg -nostdin -y -hide_banner -loglevel "$LOG_LEVEL" "${QUIET[@]}" "${STATS_ARGS[@]}" \
         -rtsp_transport tcp -timeout "$RTSP_TIMEOUT_US" \
         -probesize 500000 -analyzeduration 500000 \
         -fflags nobuffer "${DEC_ARGS[@]}" \

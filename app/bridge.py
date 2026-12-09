@@ -202,7 +202,9 @@ async def _close_panel_call(call_id: str) -> None:
     # during a ring call the door speaker belongs to the panel that answered
     ring_talking = active_session is not None and active_session.state == "talking"
     if call["audio"] and talkback.panel == call["instance"] and not ring_talking:
-        await talkback.stop()
+        # in the background: this runs inside baresip's event handler, and stopping
+        # FFmpeg can take up to 2 s - command answers from baresip must not wait for it
+        spawn(talkback.stop())
 
 
 async def _limit_panel_call(instance: str, call_id: str, after: float, why: str) -> None:
@@ -233,6 +235,7 @@ async def on_panel_call_event(instance: str, msg: dict) -> None:
         logger.info("%s: session opened on the panel.", instance)
         panel_calls[call_id] = {"instance": instance, "audio": False, "tasks": [
             spawn(_limit_panel_call(instance, call_id, PANEL_SESSION_MAX_SEC, "session limit reached"))]}
+        spawn(stop_preview_grab())          # the panel's call opens the camera device now
     elif etype == "CALL_RTPESTAB" and msg.get("param") == "audio":
         call = panel_calls.get(call_id)
         # audio from the panel = somebody talks; a plain camera view sends none
@@ -480,6 +483,38 @@ async def get_system_status() -> str:
                                   s.get("baresip_g2", "unknown"))
 
 
+def call_in_progress() -> bool:
+    return call_lock.locked() or panel_session() is not None
+
+
+IDLE_POLL_SEC = 1.0
+_pending_restart: list[str] = []
+_restart_waiting = False
+
+
+async def restart_when_idle(services: list[str], max_wait: float = 900.0) -> None:
+    """Restart media processes only between calls - a restart ends a running call.
+    Several saves during one call end in one restart afterwards."""
+    global _restart_waiting
+    _pending_restart.extend(s for s in services if s not in _pending_restart)
+    if _restart_waiting:
+        return                              # the waiting task takes these along
+    _restart_waiting = True
+    try:
+        waited = 0.0
+        if call_in_progress():
+            logger.info("Settings saved during a call - restarting %s after it.",
+                        " ".join(_pending_restart))
+        while call_in_progress() and waited < max_wait:
+            await asyncio.sleep(IDLE_POLL_SEC)
+            waited += IDLE_POLL_SEC
+    finally:
+        _restart_waiting = False
+    todo = list(_pending_restart)
+    _pending_restart.clear()
+    await async_restart_services(todo)
+
+
 async def async_restart_services(services: list[str]):
     global _status_cache
     unknown = [s for s in services if s not in ALLOWED_SERVICES]
@@ -620,6 +655,7 @@ async def trigger_sip_calls():
                               on_answered=_talkback_start, on_finished=talkback.stop,
                               with_video=with_video)
         active_session = session
+        await stop_preview_grab()
         peak = {"cpu": 0.0, "core_max": 0.0, "temp_c": 0.0, "fps_min": None}
         watcher = spawn(_watch_load(peak))
         try:
@@ -632,17 +668,19 @@ async def trigger_sip_calls():
                                 "setup_ms": result.setup_ms, "video": with_video,
                                 "time": time.strftime("%Y-%m-%d %H:%M:%S")}
             stuck = result.unresponsive
-        except TimeoutError:
-            logger.error("Ring sequence timed out — forcing hangup.")
+        except Exception as e:             # incl. TimeoutError of the overall limit
+            if isinstance(e, TimeoutError):
+                logger.error("Ring sequence timed out — forcing hangup.")
+            else:
+                logger.exception("Ring sequence failed — forcing hangup.")
             stuck = await _hangup_all([p.client for p in panels])
-        except Exception:
-            logger.exception("Ring sequence failed — forcing hangup.")
-            stuck = await _hangup_all([p.client for p in panels])
+            last_ring_result = {"outcome": "error", "answered_by": None, "duration_sec": 0,
+                                "rings": getattr(session, "rings", 1), "setup_ms": 0, "video": with_video,
+                                "time": time.strftime("%Y-%m-%d %H:%M:%S")}
         finally:
             active_session = None
             watcher.cancel()
-            if last_ring_result:
-                last_ring_result["peak"] = peak
+        last_ring_result["peak"] = peak
     if stuck:
         # connected but not answering = hanging baresip -> only a restart helps
         logger.error("Baresip %s does not respond - restarting it.", ", ".join(stuck))
@@ -733,6 +771,16 @@ async def api_status():
 
 _preview_cache: dict = {"t": 0.0, "data": None}
 _preview_lock = asyncio.Lock()
+_preview_proc: asyncio.subprocess.Process | None = None
+
+
+async def stop_preview_grab() -> None:
+    """End a running preview grab at once: while it reads /dev/video98, baresip
+    could get 'device busy' when it opens the camera for a call."""
+    proc = _preview_proc
+    if proc is not None and proc.returncode is None:
+        proc.kill()
+        await proc.wait()
 
 
 def _preview_cmd() -> list[str]:
@@ -752,8 +800,9 @@ async def grab_preview() -> bytes | None:
     the panel video in 2-second bursts. Not grabbed during a call, so nothing
     else touches the camera device while Baresip streams from it.
     """
+    global _preview_proc
     cached = _preview_cache["data"]
-    if active_session is not None or panel_session():
+    if call_lock.locked() or active_session is not None or panel_session():
         return cached                      # the camera device is busy: no new grab
     if cached and time.monotonic() - _preview_cache["t"] < PREVIEW_MAX_AGE:
         return cached
@@ -767,6 +816,7 @@ async def grab_preview() -> bytes | None:
         except OSError as e:
             logger.debug("Preview grab failed to start: %s", e)
             return None
+        _preview_proc = proc
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout=4)
         except TimeoutError:
@@ -774,6 +824,8 @@ async def grab_preview() -> bytes | None:
             await proc.wait()
             logger.debug("Preview grab timed out")
             return None
+        finally:
+            _preview_proc = None
         if proc.returncode != 0 or not out.startswith(b"\xff\xd8"):
             logger.debug("Preview grab failed: %s", err.decode(errors="replace").strip()[-300:])
             return None
@@ -935,7 +987,6 @@ def _redirect(msg: str) -> RedirectResponse:
 
 @app.post("/update-config", dependencies=[Depends(require_same_origin)])
 async def update_config(
-    background_tasks: BackgroundTasks,
     PROTECT_HOST: str = Form(""),
     PROTECT_API_KEY: str = Form(""),
     PROTECT_CAMERA_ID: str = Form(""),
@@ -1032,8 +1083,10 @@ async def update_config(
             "DEBUG_LOGGING"} & set(changed):
         restart += ["baresip_g1", "baresip_g2"]
     if restart:
-        background_tasks.add_task(async_restart_services, restart)
-        msg = "Settings saved - restarting " + " ".join(restart)
+        busy = call_in_progress()
+        spawn(restart_when_idle(restart))
+        msg = ("Settings saved - applied after the running call" if busy
+               else "Settings saved - restarting " + " ".join(restart))
     elif changed:
         msg = "Settings saved"
     else:
@@ -1079,7 +1132,7 @@ async def protect_cameras(host: str = Form(""), api_key: str = Form("")):
 
 @app.post("/test-talkback", dependencies=[Depends(require_same_origin)])
 async def test_talkback():
-    if call_lock.locked():
+    if call_in_progress():
         return _redirect("A call is running")
     if not (protect_client and cached_config.get("PROTECT_CAMERA_ID")):
         return _redirect("Validation Failed: set up the Protect API and camera first")
@@ -1095,7 +1148,7 @@ async def test_talkback():
 
 @app.post("/test-ring", dependencies=[Depends(require_same_origin)])
 async def test_ring():
-    if call_lock.locked():
+    if call_in_progress():
         return RedirectResponse(url="/?msg=A+call+is+already+running", status_code=303)
     spawn(trigger_sip_calls())
     return RedirectResponse(url="/?msg=Test+ring+started", status_code=303)

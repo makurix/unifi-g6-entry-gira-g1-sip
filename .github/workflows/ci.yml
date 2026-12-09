@@ -12,8 +12,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
           cache: pip
@@ -33,9 +33,10 @@ jobs:
         run: pytest -q
 
   image:
-    runs-on: ubuntu-latest
+    # native arm64, like the Raspberry Pi 5 (free for public repositories)
+    runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       # compiles baresip from source; the Dockerfile fails if a required module is missing
       - name: Build the container image
         run: docker build -t gira-bridge:ci .

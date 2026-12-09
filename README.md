@@ -136,6 +136,8 @@ Settings are stored in `data/config.env`. Change `TZ` in `compose.yaml` to your 
 | Protect hands out a new stream link | detected (every 30 s while there is no picture), stored, FFmpeg restarted |
 | No camera picture when someone rings | the panels ring anyway, as a call without video |
 | Baresip stops responding | that instance is restarted |
+| A call to a panel fails at once, before it rings | dialled once more |
+| Settings saved during a call | the media processes restart after the call, not during it |
 | Panel disappears during a call (no audio for 20 s) | Baresip hangs up |
 | Connection to Protect drops | the event stream reconnects (2–30 s back-off) |
 | Web app is stopped during a call | it hangs up first |
