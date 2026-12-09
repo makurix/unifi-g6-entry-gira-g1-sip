@@ -1,5 +1,6 @@
 """Tests for the Protect API client, the ring event stream and talkback."""
 import asyncio
+import itertools
 import json
 import logging
 import os
@@ -12,8 +13,8 @@ import pytest
 from websockets.asyncio.server import serve
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
-import protect_api  # noqa: E402
-from protect_api import (  # noqa: E402
+import protect_api
+from protect_api import (
     ProtectClient,
     ProtectError,
     RingListener,
@@ -21,7 +22,7 @@ from protect_api import (  # noqa: E402
     TalkbackSession,
     normalize_rtsp_url,
 )
-from talkback import Talkback, alsa_capture_device, build_output_args  # noqa: E402
+from talkback import Talkback, alsa_capture_device, build_output_args
 
 CAM = "0123456789abcdef01234567"   # made-up id in the format Protect uses
 
@@ -260,6 +261,12 @@ class TestRingListener:
                 if len(times) >= n:
                     break
                 await asyncio.sleep(0.01)
+            # let the client see the close of the last connection too, before stopping
+            # (otherwise the stop can land inside it and last_error is still empty)
+            for _ in range(100):
+                if not rl.connected and rl.last_error:
+                    break
+                await asyncio.sleep(0.01)
             await rl.stop()
         return rl
 
@@ -270,7 +277,7 @@ class TestRingListener:
         caplog.set_level(logging.INFO, logger="gira-bridge.protect")
         times = []
         rl = await self._accept_and_close(times, 5)
-        gaps = [b - a for a, b in zip(times, times[1:], strict=False)]
+        gaps = [b - a for a, b in itertools.pairwise(times)]
         # 0.02, 0.04, 0.08, 0.16 s - not RECONNECT_MIN_SEC forever
         assert len(gaps) >= 4 and gaps[3] >= 0.15, gaps
         assert any("closed by the console" in r.getMessage() for r in caplog.records)
@@ -381,7 +388,7 @@ def _udp_listener():
 
 
 @pytest.mark.asyncio
-async def test_talkback_streams_opus_rtp_to_session_url():
+async def test_talkback_streams_opus_rtp_to_session_url(monkeypatch):
     """Real FFmpeg: test source -> Opus RTP -> local UDP 'camera'."""
     sock = _udp_listener()
     port = sock.getsockname()[1]
@@ -392,12 +399,13 @@ async def test_talkback_streams_opus_rtp_to_session_url():
 
     async def fast_sleep(t):
         await orig(min(t, 0.01))
-    tbmod.asyncio.sleep = fast_sleep        # skip the 1 s busy back-off
-    try:
+    # skip the 1 s busy back-off. tbmod.asyncio is the global asyncio module, so the
+    # patch is limited to the start() call and undone right after it (also on failure).
+    with monkeypatch.context() as m:
+        m.setattr(tbmod.asyncio, "sleep", fast_sleep)
         ok = await tb.start("g2", client, CAM, 0.0, input_args=[
             "-re", "-f", "lavfi", "-i", "sine=frequency=500:sample_rate=8000"])
-    finally:
-        tbmod.asyncio.sleep = orig
+    assert asyncio.sleep is orig
     assert ok and tb.state == "active" and tb.panel == "g2" and client.calls == 2
     packets = []
     for _ in range(60):

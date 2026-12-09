@@ -14,6 +14,7 @@ The console uses a self-signed certificate -> TLS verification is disabled
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -86,7 +87,8 @@ class ProtectClient:
         self.scheme = scheme
         self.base = f"{scheme}://{self.host}{API_PREFIX}"
         self._http = httpx.AsyncClient(
-            base_url=self.base, verify=False, trust_env=False, timeout=timeout,
+            # consoles use self-signed certificates (LAN only, see README "Security")
+            base_url=self.base, verify=False, trust_env=False, timeout=timeout,  # noqa: S501
             headers={"X-API-Key": self.api_key, "Accept": "application/json"},
             transport=transport,
         )
@@ -209,10 +211,8 @@ class RingListener:
     async def stop(self) -> None:
         if self._task:
             self._task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._task
-            except (asyncio.CancelledError, Exception):
-                pass
             self._task = None
         self.connected = False
 

@@ -11,6 +11,7 @@ Run:  python tests/integration_baresip.py      (needs baresip with
       account,menu,avcodec,ctrl_tcp,g711,fakevideo,aufile modules)
 """
 import asyncio
+import contextlib
 import os
 import re
 import shutil
@@ -20,21 +21,32 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "app"))
-from baresip_ctrl import BaresipClient  # noqa: E402
-from call_manager import Panel, RingSession  # noqa: E402
+from baresip_ctrl import BaresipClient
+from call_manager import Panel, RingSession
 
 BARESIP = os.getenv("BARESIP_BIN", shutil.which("baresip") or "/usr/local/bin/baresip")
 MODULE_PATH = os.getenv("BARESIP_MODULES", "/usr/local/lib/baresip/modules")
-WAV = "/usr/local/share/baresip/ring.wav"
+# ring.wav comes with baresip: PREFIX/share/baresip next to PREFIX/bin/baresip
+WAV = os.getenv("BARESIP_WAV") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.realpath(BARESIP))), "share", "baresip", "ring.wav")
+REQUIRED_MODULES = ("account", "menu", "avcodec", "ctrl_tcp", "g711", "fakevideo", "aufile")
 BRIDGE_CTRL, PANEL_CTRL = 14444, 14450
 def _lan_ip():
+    import ipaddress
     import socket
     sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        sk.connect(("192.0.2.123", 9))   # no packet is sent; picks the LAN interface
-        return sk.getsockname()[0]
+        # UDP connect() only selects the route and source address, no packet is sent;
+        # 192.0.2.0/24 is TEST-NET-1 (never a real host). Needs a default route.
+        sk.connect(("192.0.2.123", 9))
+        ip = sk.getsockname()[0]
+    except OSError as e:
+        sys.exit(f"cannot determine the LAN IP ({e}); set TEST_LAN_IP")
     finally:
         sk.close()
+    if ipaddress.ip_address(ip).is_loopback or ipaddress.ip_address(ip).is_unspecified:
+        sys.exit(f"LAN IP detection returned {ip}; set TEST_LAN_IP to a non-loopback address")
+    return ip
 
 
 # baresip ignores the loopback interface for SIP, so use the LAN address
@@ -264,10 +276,8 @@ async def stuck_scenario(bridge_proc):
     finally:
         bridge_proc.send_signal(signal.SIGCONT)
     await asyncio.sleep(1.0)
-    try:
+    with contextlib.suppress(Exception):
         await bridge.command("hangupall")
-    except Exception:
-        pass
     await bridge.stop()
     print(f"[stuck] outcome={result.outcome} unresponsive={result.unresponsive}")
     return result.unresponsive == ["g1"]
@@ -417,8 +427,31 @@ async def panel_call_scenario(tmp):
         udp.close()
 
 
+def preflight():
+    """Fail fast with a clear message instead of timeouts when the setup is incomplete."""
+    problems = []
+    if not (os.path.isfile(BARESIP) and os.access(BARESIP, os.X_OK)):
+        problems.append(f"baresip binary not found: {BARESIP} (set BARESIP_BIN)")
+    missing = [m for m in REQUIRED_MODULES
+               if not os.path.isfile(os.path.join(MODULE_PATH, f"{m}.so"))]
+    if missing:
+        problems.append(f"baresip modules missing in {MODULE_PATH}: {', '.join(missing)} "
+                        "(set BARESIP_MODULES)")
+    if not os.path.isfile(WAV):
+        problems.append(f"audio file not found: {WAV} (set BARESIP_WAV)")
+    if not shutil.which("ffmpeg"):
+        problems.append("ffmpeg not on PATH")
+    for p in problems:
+        print(f"[setup] {p}", file=sys.stderr)
+    return not problems
+
+
 async def main():
+    if not preflight():
+        print("RESULT: FAIL setup")
+        return 2
     tmp = tempfile.mkdtemp(prefix="gira-it-")
+    print(f"baresip={BARESIP} modules={MODULE_PATH} lan_ip={LAN_IP} logs={tmp}", flush=True)
     bdir, pdir = os.path.join(tmp, "bridge"), os.path.join(tmp, "panel")
     os.makedirs(bdir)
     os.makedirs(pdir)

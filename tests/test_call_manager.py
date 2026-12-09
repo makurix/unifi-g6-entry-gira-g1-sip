@@ -6,7 +6,7 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
-from call_manager import Panel, RingSession  # noqa: E402
+from call_manager import Panel, RingSession
 
 
 class FakeClient:
@@ -77,7 +77,7 @@ async def test_answer_on_g2_stops_g1_and_ends_when_g2_hangs_up():
 
 @pytest.mark.asyncio
 async def test_answered_call_is_limited_by_max_talk():
-    s, c1, c2 = make(ring=2, talk=0.3)
+    s, c1, _c2 = make(ring=2, talk=0.3)
     feeder = asyncio.create_task(feed(s, [("g1", ev("CALL_ESTABLISHED"))]))
     r = await s.run()
     await feeder
@@ -89,7 +89,7 @@ async def test_answered_call_is_limited_by_max_talk():
 
 @pytest.mark.asyncio
 async def test_all_panels_reject_finishes_early():
-    s, c1, c2 = make(ring=5)
+    s, c1, _c2 = make(ring=5)
     feeder = asyncio.create_task(feed(s, [
         ("g1", ev("CALL_CLOSED", param="603 Decline")),
         ("g2", ev("CALL_CLOSED", param="486 Busy Here")),
@@ -119,7 +119,7 @@ async def test_local_failure_right_after_dialing_is_retried_once():
 
 @pytest.mark.asyncio
 async def test_second_local_failure_is_not_retried():
-    s, c1, c2 = make(ring=1.5)
+    s, c1, _c2 = make(ring=1.5)
     feeder = asyncio.create_task(feed(s, [
         ("g1", ev("CALL_CLOSED", param="Unknown error -16")),
         ("g1", ev("CALL_CLOSED", param="Unknown error -16")),
@@ -132,7 +132,7 @@ async def test_second_local_failure_is_not_retried():
 
 @pytest.mark.asyncio
 async def test_incoming_show_video_events_are_ignored():
-    s, c1, c2 = make(ring=0.4)
+    s, _c1, _c2 = make(ring=0.4)
     feeder = asyncio.create_task(feed(s, [
         ("g1", ev("CALL_ESTABLISHED", direction="incoming")),
         ("g1", ev("CALL_CLOSED", direction="incoming")),
@@ -161,7 +161,7 @@ async def test_only_busy_instance_is_cleared_first():
 
 @pytest.mark.asyncio
 async def test_state_property_follows_call():
-    s, c1, c2 = make(ring=2, talk=5)
+    s, _c1, _c2 = make(ring=2, talk=5)
     seen = []
 
     async def watch():
@@ -190,14 +190,14 @@ async def test_offline_instance_is_skipped():
 
 @pytest.mark.asyncio
 async def test_no_reachable_panels():
-    s, c1, c2 = make(g1=FakeClient(connected=False), g2=FakeClient(connected=False))
+    s, _c1, _c2 = make(g1=FakeClient(connected=False), g2=FakeClient(connected=False))
     r = await s.run()
     assert r.outcome == "no_panels"
 
 
 @pytest.mark.asyncio
 async def test_failed_dial_counts_as_closed():
-    s, c1, c2 = make(ring=5, g1=FakeClient(fail_dial=True), g2=FakeClient(fail_dial=True))
+    s, _c1, _c2 = make(ring=5, g1=FakeClient(fail_dial=True), g2=FakeClient(fail_dial=True))
     loop = asyncio.get_running_loop()
     t0 = loop.time()
     r = await s.run()
@@ -474,7 +474,7 @@ async def test_no_ringing_again_while_hanging_up():
 async def test_early_retry_does_not_ring_a_panel_after_the_other_answered(monkeypatch):
     import call_manager
     monkeypatch.setattr(call_manager, "EARLY_RETRY_DELAY", 0.2)
-    s, c1, c2 = make(ring=2, talk=0.3)
+    s, c1, _c2 = make(ring=2, talk=0.3)
     feeder = asyncio.create_task(feed(s, [
         ("g1", ev("CALL_CLOSED", param="Unknown error -16")),   # g1 retry scheduled ...
         ("g2", ev("CALL_ESTABLISHED")),                          # ... g2 answers meanwhile

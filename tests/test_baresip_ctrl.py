@@ -11,8 +11,8 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
-import baresip_ctrl  # noqa: E402
-from baresip_ctrl import BaresipClient, NetstringDecoder, NetstringError, encode_netstring  # noqa: E402
+import baresip_ctrl
+from baresip_ctrl import BaresipClient, NetstringDecoder, NetstringError, encode_netstring
 
 
 def ns(obj) -> bytes:

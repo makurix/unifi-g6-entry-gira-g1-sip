@@ -8,6 +8,7 @@ CPU values need two samples; sample() returns the change since the last call.
 """
 from __future__ import annotations
 
+import contextlib
 import glob
 import os
 import shutil
@@ -180,10 +181,8 @@ class SysStats:
             disk_pct = disk_free_gb = None
         throttled = None
         if self._throttle:
-            try:
+            with contextlib.suppress(OSError):
                 throttled = decode_throttled(_read(self._throttle))
-            except OSError:
-                pass
         if _undervoltage_alarm():
             throttled = throttled or {"now": [], "past": []}
             if "under-voltage" not in throttled["now"]:

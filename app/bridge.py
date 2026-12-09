@@ -6,6 +6,7 @@ Gira G1 panels through two baresip instances (ctrl_tcp), serves the dashboard
 and controls the other processes through supervisord.
 """
 import asyncio
+import contextlib
 import http.client
 import json
 import logging
@@ -19,7 +20,7 @@ import threading
 import time
 import xmlrpc.client
 from contextlib import asynccontextmanager
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from dotenv import dotenv_values
 from fastapi import BackgroundTasks, Depends, FastAPI, Form, HTTPException, Query, Request
@@ -266,12 +267,50 @@ async def on_panel_call_event(instance: str, msg: dict) -> None:
 # -------------------------------------------------------------------
 # CSRF protection (dashboard forms)
 # -------------------------------------------------------------------
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _host_port(netloc: str, scheme: str) -> tuple[str, int | None] | None:
+    """(host, port) of 'host[:port]', lower case, default port dropped; None if malformed."""
+    try:
+        parts = urlsplit(f"//{netloc}")    # ValueError for a broken [IPv6] literal
+        port = parts.port                  # ValueError for a port that is not 0-65535
+    except ValueError:
+        return None
+    if not parts.hostname or "@" in parts.netloc:
+        return None
+    return parts.hostname, (None if port == _DEFAULT_PORTS[scheme] else port)
+
+
+def _same_origin(origin: str, host: str) -> bool:
+    try:
+        parts = urlsplit(origin)
+    except ValueError:
+        return False
+    # an Origin header is exactly scheme://host[:port] - anything else ("null",
+    # other schemes, paths, ...) is not the dashboard
+    if (parts.scheme not in _DEFAULT_PORTS or parts.path not in ("", "/")
+            or parts.query or parts.fragment):
+        return False
+    mine = _host_port(parts.netloc, parts.scheme)
+    return mine is not None and mine == _host_port(host, parts.scheme)
+
+
 async def require_same_origin(request: Request):
+    """Refuse state-changing requests that a foreign web page made the browser send.
+
+    Browsers always send Origin on a cross-site POST (and Sec-Fetch-Site on every
+    request), so a request without Origin does not come from a foreign page: it is a
+    non-browser client (curl, scripts, tests) and allowed. Host and Origin are compared
+    as host[:port], case-insensitively; the scheme may differ (TLS-terminating proxy).
+    """
+    if request.headers.get("sec-fetch-site", "").lower() == "cross-site":
+        logger.warning("CSRF check failed: cross-site request (origin=%r)", request.headers.get("origin"))
+        raise HTTPException(status_code=403, detail="CSRF check failed: cross-site request")
     origin = request.headers.get("origin")
     if origin is not None:
         host = request.headers.get("host", "")
-        origin_host = origin.replace("https://", "").replace("http://", "").rstrip("/")
-        if origin_host != host:
+        if not _same_origin(origin, host):
             logger.warning("CSRF check failed: origin=%r host=%r", origin, host)
             raise HTTPException(status_code=403, detail="CSRF check failed: origin mismatch")
 
@@ -505,10 +544,8 @@ async def _supervisorctl(*args: str, timeout: float = 15.0) -> tuple[int, str]:
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
     except TimeoutError:
-        try:
+        with contextlib.suppress(ProcessLookupError):
             proc.kill()
-        except ProcessLookupError:
-            pass
         await proc.wait()
         raise
     return proc.returncode, out.decode("utf-8", "replace")
@@ -606,10 +643,11 @@ async def async_restart_services(services: list[str]):
     _invalidate_status()
     if "bridge" in services:
         # Restarting ourselves: supervisor kills this process, and asyncio would
-        # take the supervisorctl child down with it. Run it fully detached.
+        # take the supervisorctl child down with it. Run it fully detached
+        # (returns at once; fixed command, the service names are checked above).
         try:
-            subprocess.Popen(  # noqa: ASYNC220 - must outlive this process, returns at once
-                ["supervisorctl", "-c", SUPERVISOR_CONF, "restart", *services],
+            subprocess.Popen(  # noqa: ASYNC220, S603
+                ["supervisorctl", "-c", SUPERVISOR_CONF, "restart", *services],  # noqa: S607
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         except OSError as e:
             logger.error("Failed to restart services %s: %s", services, e)
@@ -908,10 +946,8 @@ async def stop_preview_grab() -> None:
     could get 'device busy' when it opens the camera for a call."""
     proc = _preview_proc
     if proc is not None and proc.returncode is None:
-        try:
+        with contextlib.suppress(ProcessLookupError):   # ended by itself in the meantime
             proc.kill()
-        except ProcessLookupError:
-            pass                            # ended by itself in the meantime
         await proc.wait()
 
 
@@ -1158,11 +1194,9 @@ async def update_config(
     except Exception as e:
         err_msg = str(e).split("\n")[0][:80]
         if hasattr(e, "errors"):
-            try:
+            with contextlib.suppress(Exception):    # keep the plain message then
                 first = e.errors()[0]
                 err_msg = f"{first['loc'][0]}: {first['msg']}"[:100]
-            except Exception:
-                pass
         return _redirect(f"Validation Failed: {err_msg}")
 
     old = dict(cached_config)

@@ -3,7 +3,8 @@ line-length = 110
 target-version = "py313"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "B", "UP", "I", "ASYNC", "C4", "PIE"]
+# S = security checks (bandit), SIM = simplifications, RUF = ruff's own checks
+select = ["E", "F", "W", "B", "UP", "I", "ASYNC", "C4", "PIE", "S", "SIM", "RUF"]
 ignore = [
     "ASYNC109",   # explicit timeout parameters are part of the small client API
     "C408",       # dict(KEY=...) keeps the form/config fixtures readable
@@ -15,4 +16,6 @@ known-first-party = ["baresip_ctrl", "bridge", "call_manager", "protect_api", "s
 
 [tool.ruff.lint.per-file-ignores]
 # tests use small blocking file helpers inside async tests on purpose
-"tests/*" = ["ASYNC", "B017", "E402"]
+# tests: asserts, subprocesses with fixed arguments, temp paths and inline file reads
+# are what tests are made of; "×" appears in the expected UI texts
+"tests/*" = ["ASYNC", "B017", "E402", "S101", "S603", "S607", "S108", "SIM115", "RUF001", "RUF012"]

@@ -6,6 +6,7 @@
 Run: uvicorn fake_protect:app --port 18443   (env TALKBACK_PORT = UDP port of the 'speaker')
 """
 import asyncio
+import contextlib
 import json
 import os
 
@@ -49,8 +50,6 @@ async def events(ws: WebSocket):
     await ws.send_text(json.dumps({"type": "add", "item": {
         "id": "ring-1", "modelKey": "event", "type": "ring", "start": 1, "end": None, "device": CAM}}))
     print("FAKE ring sent", flush=True)
-    try:
+    with contextlib.suppress(Exception):    # the bridge closed the stream
         while True:
             await ws.receive_text()
-    except Exception:
-        pass

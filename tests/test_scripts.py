@@ -5,6 +5,7 @@ test_ffmpeg_filter.py); start_baresip.sh runs for real with a stub baresip and
 the stub/real tools pointed to temporary directories.
 """
 import configparser
+import contextlib
 import fnmatch
 import os
 import re
@@ -110,10 +111,8 @@ def _start_loopback(tmp_path, py: str):
 
 
 def _stop(p):
-    try:
+    with contextlib.suppress(ProcessLookupError):
         os.killpg(p.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
     p.wait(timeout=10)
 
 

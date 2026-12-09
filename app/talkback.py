@@ -10,6 +10,7 @@ Started when a panel answers, stopped when the call ends.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import time
@@ -51,11 +52,11 @@ def build_output_args(session: TalkbackSession, gain_db: float) -> list[str]:
     if codec == "opus":
         if rate not in OPUS_RATES:          # e.g. 22050 -> nearest valid Opus rate
             rate = min(OPUS_RATES, key=lambda r: abs(r - rate))
-        return common + ["-ar", str(rate), "-c:a", "libopus", "-application", "voip",
-                         "-b:a", "32k", "-frame_duration", "20", "-f", "rtp", session.url]
+        return [*common, "-ar", str(rate), "-c:a", "libopus", "-application", "voip",
+                "-b:a", "32k", "-frame_duration", "20", "-f", "rtp", session.url]
     if codec == "aac":
-        return common + ["-ar", str(rate), "-c:a", "aac", "-b:a", "48k",
-                         "-f", "adts", session.url]
+        return [*common, "-ar", str(rate), "-c:a", "aac", "-b:a", "48k",
+                "-f", "adts", session.url]
     raise ProtectError(f"talkback codec '{codec}' not supported")
 
 
@@ -133,7 +134,8 @@ class Talkback:
         return True
 
     async def _pump_log(self, proc: asyncio.subprocess.Process) -> None:
-        assert proc.stderr is not None
+        if proc.stderr is None:             # started without a stderr pipe: nothing to read
+            return
         shown = 0
         async for line in proc.stderr:
             text = line.decode("utf-8", "replace").rstrip()
@@ -167,10 +169,8 @@ class Talkback:
         self._gen += 1                       # a start still waiting for Protect gives up
         proc, self._proc = self._proc, None
         if proc and proc.returncode is None:
-            try:
+            with contextlib.suppress(ProcessLookupError):   # ended by itself in the meantime
                 proc.terminate()
-            except ProcessLookupError:       # ended by itself in the meantime
-                pass
             try:
                 await asyncio.wait_for(proc.wait(), 2.0)
             except TimeoutError:
@@ -192,10 +192,8 @@ class Talkback:
         ok = await self.start("g1", client, camera_id, gain_db, input_args=tone)
         proc = self._proc
         if ok and proc:
-            try:
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(proc.wait(), seconds + 5)
-            except TimeoutError:
-                pass
             async with self._lock:
                 if self._proc is proc:      # not if a real call took the speaker meanwhile
                     await self._stop_locked()

@@ -10,7 +10,7 @@ import sys
 from dotenv import dotenv_values
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from settings import CONFIG_FILE, DEFAULTS, VIDEO_PROFILES, clean  # noqa: E402
+from settings import CONFIG_FILE, DEFAULTS, VIDEO_PROFILES, clean
 
 values = dotenv_values(CONFIG_FILE) if os.path.exists(CONFIG_FILE) else {}
 SECRET_KEYS = {"PROTECT_API_KEY"}   # never exported to the media processes

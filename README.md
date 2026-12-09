@@ -183,9 +183,13 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
                                                 # opened on a panel, hanging Baresip
 ```
 
-GitHub Actions runs ruff, shellcheck and the unit tests on every push and builds the container image on an arm64 runner (the architecture of the Raspberry Pi).
+GitHub Actions runs on every push:
 
-The integration test needs a locally installed Baresip ≥ 4.13 with the modules `account menu avcodec ctrl_tcp g711 fakevideo aufile`.
+- ruff (including security checks) and shellcheck, then the unit tests,
+- the integration test with real Baresip calls (Baresip is built once and cached),
+- a build of the container image on an arm64 runner (the architecture of the Raspberry Pi).
+
+The integration test needs Baresip ≥ 4.13 with the modules `account menu avcodec ctrl_tcp g711 fakevideo aufile`. `tests/ci/build_baresip.sh` builds exactly that (the versions the container uses) into a folder of your choice; point the test to it with `BARESIP_BIN` and `BARESIP_MODULES`.
 
 | File | Purpose |
 |---|---|

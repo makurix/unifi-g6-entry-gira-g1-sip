@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,7 @@ os.environ.update({
 os.makedirs(os.environ["GIRA_LOG_DIR"], exist_ok=True)
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
-import bridge as wl  # noqa: E402
+import bridge as wl
 
 CONFIG = os.environ["GIRA_CONFIG_FILE"]
 LOGS = os.environ["GIRA_LOG_DIR"]
@@ -42,19 +43,49 @@ async def settle():
 
 
 
-@pytest.fixture(autouse=True)
-def reset_state():
-    if os.path.exists(CONFIG):
-        os.remove(CONFIG)
+@pytest.fixture(autouse=True, scope="session")
+def _remove_tmp_dir():
+    """The module-level temp dir (config, feed stats, logs) is removed after the run."""
+    yield
+    shutil.rmtree(_TMP, ignore_errors=True)
+
+
+def _reset_module_state():
+    for path in (CONFIG, os.environ["GIRA_FEED_FILE"]):
+        if os.path.exists(path):
+            os.remove(path)
+    os.makedirs(LOGS, exist_ok=True)
+    for name in os.listdir(LOGS):              # log text of one test must not reach the next
+        os.remove(os.path.join(LOGS, name))
     wl.last_ring_time = 0
-    wl._status_cache = None
+    wl.last_ring_result.clear()
+    wl._invalidate_status()
+    # locks bind to the event loop of their first contended use; every test has its own loop
     wl.call_lock = asyncio.Lock()
+    wl._protect_lock = asyncio.Lock()
+    wl._preview_lock = asyncio.Lock()
     wl.active_session = None
     wl.panel_calls.clear()
+    wl.baresip_clients.clear()
+    wl._bg_tasks.clear()                      # tasks of a closed loop of an earlier test
+    wl._pending_restart.clear()
+    wl._restart_waiting = False
+    wl._preview_cache.update(t=0.0, data=None)
+    wl._preview_proc = None
+    wl._protect_sig = ()
+    wl.protect_client = None
+    wl.ring_listener = None
+    wl.talkback.panel = None
+    wl.talkback.state = "idle"
+    wl.talkback.last_error = ""
     wl.load_config_to_cache()
+
+
+@pytest.fixture(autouse=True)
+def reset_state():
+    _reset_module_state()
     yield
-    wl._status_cache = None
-    wl.panel_calls.clear()
+    _reset_module_state()
 
 
 @pytest_asyncio.fixture
@@ -1031,7 +1062,7 @@ async def test_no_preview_grab_while_a_ring_is_starting():
 
 @pytest.mark.asyncio
 async def test_panel_hangup_does_not_block_baresip_events(panel_env):
-    _, start, stop = panel_env
+    _, _start, stop = panel_env
     gate = asyncio.Event()
 
     async def slow_stop():                           # FFmpeg takes its time to stop
@@ -1151,7 +1182,7 @@ async def test_save_during_a_running_restart_is_not_lost():
 
 
 def test_restart_waits_out_the_longest_possible_call():
-    assert wl.MAX_RESTART_WAIT >= wl.session_time_limit(120, 600)
+    assert wl.session_time_limit(120, 600) <= wl.MAX_RESTART_WAIT
     assert wl.MAX_RESTART_WAIT >= wl.PANEL_SESSION_MAX_SEC
 
 
@@ -1395,7 +1426,8 @@ class TestLogStream:
 
     @pytest.mark.asyncio
     async def test_later_messages_only_bring_new_lines(self):
-        self._write("bridge", "a\n")
+        for name in wl.LOG_SERVICES:       # a missing log counts as reset on every poll
+            self._write(name, "a\n")
         msgs = await _stream(polls=1)
         assert len(msgs) == 2 and msgs[1]["full"] is False and "logs" not in msgs[1]
 
@@ -1404,7 +1436,7 @@ class TestLogStream:
         self._write("bridge", "a\n")
         with patch.object(wl, "SSE_POLL_INTERVAL", 0):
             resp = await wl.logs_stream(_Req(0), cursors="{broken")
-            msg = json.loads([c async for c in resp.body_iterator][0].removeprefix("data: "))
+            msg = json.loads((await anext(aiter(resp.body_iterator))).removeprefix("data: "))
         assert msg["full"] is True
 
     @pytest.mark.asyncio
@@ -1435,3 +1467,279 @@ class TestPages:
         block = html.split('id="logCursors">', 1)[1].split("</script>", 1)[0]
         assert json.loads(block)["bridge"]               # valid JSON with the cursor
         assert "<script>alert(1)" not in html            # log text stays escaped
+
+
+# ---------------------------------------------------------------- CSRF protection
+# Every state-changing route, the form it is posted with and the mock (attribute of
+# the `actions` fixture) that records its effect.
+CSRF_ROUTES = {
+    "/update-config": (dict(FORM), "store_config"),
+    "/api/protect/cameras": ({"host": "192.168.30.1", "api_key": "abcdefgh12345"}, "protect_client"),
+    "/test-talkback": ({}, "test_tone"),
+    "/test-ring": ({}, "trigger_sip_calls"),
+    "/hangup": ({}, "hangup_all"),
+    "/restart-system": ({}, "restart_services"),
+}
+# Read-only routes: a new GET route has to be checked (and added here) on purpose
+READ_ONLY_ROUTES = {"/health", "/api/status", "/api/preview.jpg", "/", "/logs", "/api/logs",
+                    "/api/logs/stream"}
+
+
+@pytest_asyncio.fixture
+async def actions(client):
+    """Every side effect of the state-changing routes, replaced by mocks."""
+    protect = MagicMock()
+    protect.return_value.list_cameras = AsyncMock(return_value=[])
+    protect.return_value.get_rtsp_url = AsyncMock(return_value="rtsp://192.168.30.1:7447/x")
+    protect.return_value.close = AsyncMock()
+    wl.protect_client = MagicMock()                   # /test-talkback needs a configured API
+    with patch.object(wl, "_store_config") as store, \
+         patch.object(wl, "ProtectClient", protect), \
+         patch.object(wl.talkback, "test_tone", new=AsyncMock(return_value=True)) as tone, \
+         patch.object(wl, "trigger_sip_calls", new=AsyncMock()) as trigger, \
+         patch.object(wl, "_hangup_all", new=AsyncMock(return_value=[])) as hangup, \
+         patch.object(wl, "async_restart_services", new=AsyncMock()) as restart:
+        mocks = MagicMock(store_config=store, protect_client=protect, test_tone=tone,
+                          trigger_sip_calls=trigger, hangup_all=hangup, restart_services=restart)
+
+        async def post(route, headers):
+            r = await client.post(route, data=CSRF_ROUTES[route][0], headers=headers,
+                                  follow_redirects=False)
+            await settle()                            # spawned work runs while still mocked
+            return r
+        mocks.post = post
+        yield mocks
+
+
+def _effects(actions) -> dict[str, bool]:
+    return {name: getattr(actions, name).called for _, name in CSRF_ROUTES.values()}
+
+
+class TestCsrf:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", sorted(CSRF_ROUTES))
+    @pytest.mark.parametrize("headers", [
+        {"origin": "http://evil.com"},
+        {"origin": "null"},                            # sandboxed iframe, file:// page
+        {"origin": "http://testserver.evil.com"},
+        {"origin": "http://testserver:8080"},          # another service on the same host
+        {"origin": "ftp://testserver"},
+        {"origin": "http://https://testserver"},       # fooled the old string replace
+        {"origin": "http://testserverhttp://"},
+        {"origin": "http://[::1"},                     # unparsable
+        {"sec-fetch-site": "cross-site"},              # browser without Origin on the request
+        {"sec-fetch-site": "cross-site", "origin": "http://testserver"},
+    ], ids=lambda h: ",".join(f"{k}={v}" for k, v in h.items()))
+    async def test_foreign_request_is_refused_before_anything_happens(self, actions, route, headers):
+        r = await actions.post(route, headers)
+        assert r.status_code == 403
+        assert not any(_effects(actions).values())
+        assert not os.path.exists(CONFIG)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", sorted(CSRF_ROUTES))
+    @pytest.mark.parametrize("headers", [
+        {},                                            # curl, scripts: no Origin at all
+        {"origin": "http://testserver"},
+        {"origin": "http://testserver/"},
+        {"origin": "HTTP://TestServer"},               # host names are case-insensitive
+        {"origin": "https://testserver"},              # behind a TLS-terminating proxy
+        {"origin": "http://testserver:80"},            # default port spelled out
+        {"origin": "http://testserver", "sec-fetch-site": "same-origin"},
+        {"sec-fetch-site": "same-origin"},
+        {"sec-fetch-site": "none"},                    # typed into the address bar
+    ], ids=lambda h: ",".join(f"{k}={v}" for k, v in h.items()) or "no-origin")
+    async def test_dashboard_request_is_carried_out(self, actions, route, headers):
+        r = await actions.post(route, headers)
+        assert r.status_code != 403
+        assert getattr(actions, CSRF_ROUTES[route][1]).called
+
+    @pytest.mark.asyncio
+    async def test_host_header_is_compared_case_insensitively_with_its_port(self, actions):
+        r = await actions.post("/hangup", {"host": "Bridge.LAN:8080", "origin": "http://bridge.lan:8080"})
+        assert r.status_code == 303
+        r = await actions.post("/hangup", {"host": "bridge.lan:8080", "origin": "http://bridge.lan:8081"})
+        assert r.status_code == 403
+
+    def test_every_state_changing_route_is_protected(self):
+        """A new POST/PUT/PATCH/DELETE route without the CSRF check fails here, and so does
+        a GET route nobody checked for side effects."""
+        from fastapi.routing import APIRoute
+        changing, read_only = set(), set()
+        for route in wl.app.routes:
+            if not isinstance(route, APIRoute):
+                continue
+            if route.methods & {"POST", "PUT", "PATCH", "DELETE"}:
+                assert any(d.dependency is wl.require_same_origin for d in route.dependencies), \
+                    f"{route.path} has no CSRF protection"
+                changing.add(route.path)
+            else:
+                assert route.methods <= {"GET", "HEAD"}, route.path
+                read_only.add(route.path)
+        assert changing == set(CSRF_ROUTES)
+        assert read_only == READ_ONLY_ROUTES
+
+
+# ---------------------------------------------------------------- lifespan / shutdown
+class FakeBaresip:
+    """BaresipClient stand-in recording what the lifespan does with it."""
+    instances: list["FakeBaresip"] = []
+
+    def __init__(self, name, host, port, **kwargs):
+        self.name, self.host, self.port, self.kwargs = name, host, port, kwargs
+        self.connected = True
+        self.started = self.stopped = False
+        self.commands: list[str] = []
+        self.panel_calls_at_stop = None
+        self.log: list[str] = []
+        FakeBaresip.instances.append(self)
+
+    def start(self):
+        self.started = True
+
+    async def command(self, command, params="", **kw):
+        self.commands.append(command)
+        self.log.append(f"command {command}")
+        return {"ok": True}
+
+    async def stop(self):
+        self.stopped = True
+        self.log.append("stop")
+        self.panel_calls_at_stop = dict(wl.panel_calls)
+        # like the real client: a lost connection reports itself to the app
+        self.kwargs["on_disconnect"](self.name)
+
+
+@pytest_asyncio.fixture
+async def lifespan_env():
+    FakeBaresip.instances = []
+    watchdog_started = asyncio.Event()
+
+    async def fake_watchdog():
+        watchdog_started.set()
+        await asyncio.Event().wait()
+
+    order: list[str] = []
+
+    async def talkback_stop(panel=None):
+        order.append("talkback.stop")
+
+    with patch.object(wl, "BaresipClient", FakeBaresip), \
+         patch.object(wl, "apply_protect_config", new=AsyncMock()) as apply, \
+         patch.object(wl, "_shutdown_protect", new=AsyncMock()) as shutdown, \
+         patch.object(wl, "stream_watchdog", fake_watchdog), \
+         patch.object(wl.talkback, "stop", new=AsyncMock(side_effect=talkback_stop)) as stop:
+        yield MagicMock(apply=apply, shutdown=shutdown, talkback_stop=stop, order=order,
+                        watchdog_started=watchdog_started)
+
+
+class TestLifespan:
+    @pytest.mark.asyncio
+    async def test_startup_wires_and_starts_both_baresip_clients(self, lifespan_env):
+        async with wl.app.router.lifespan_context(wl.app):
+            clients = FakeBaresip.instances
+            assert [(c.name, c.host, c.port) for c in clients] == [
+                ("g1", "127.0.0.1", 4444), ("g2", "127.0.0.1", 4445)]
+            for c in clients:
+                assert c.kwargs["on_event"] is wl.on_baresip_event
+                assert c.kwargs["on_disconnect"] is wl.on_baresip_disconnect
+                assert c.started and not c.stopped
+            assert wl.baresip_clients == {"g1": clients[0], "g2": clients[1]}
+            lifespan_env.apply.assert_awaited_once()
+            await asyncio.wait_for(lifespan_env.watchdog_started.wait(), 1)
+            watchdog = [t for t in wl._bg_tasks if t.get_coro().__name__ == "fake_watchdog"]
+            assert len(watchdog) == 1
+        await settle()
+        assert watchdog[0].cancelled()
+        assert not wl.baresip_clients
+
+    @pytest.mark.asyncio
+    async def test_shutdown_during_a_ring_hangs_up_and_stops_in_order(self, lifespan_env):
+        async with wl.app.router.lifespan_context(wl.app):
+            clients = FakeBaresip.instances
+            wl.active_session = MagicMock(state="ringing", answered_by=None)
+            # a camera view is open on panel 1 when the bridge stops
+            wl.panel_calls["c1"] = {"instance": "g1", "audio": True, "gen": 0, "tasks": []}
+            wl.talkback.panel = "g1"
+        for c in clients:
+            assert c.commands == ["hangupall"]         # no panel is left ringing
+            assert c.stopped and c.log[-1] == "stop"
+            # cleared before stopping: on_disconnect found no session to clean up
+            assert c.panel_calls_at_stop == {}
+        lifespan_env.talkback_stop.assert_awaited()
+        lifespan_env.shutdown.assert_awaited_once()
+        await settle()
+        # only the shutdown's own stop: no cleanup of the panel session was spawned
+        assert lifespan_env.order == ["talkback.stop"]
+        assert not wl.baresip_clients and not wl.panel_calls
+
+    @pytest.mark.asyncio
+    async def test_shutdown_without_a_call_sends_no_hangup(self, lifespan_env):
+        async with wl.app.router.lifespan_context(wl.app):
+            clients = FakeBaresip.instances
+        assert all(c.commands == [] and c.stopped for c in clients)
+        lifespan_env.talkback_stop.assert_awaited()
+        assert not wl.baresip_clients
+
+
+# ---------------------------------------------------------------- stream watchdog
+async def _wait_for(predicate, timeout=1.0):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "condition not reached"
+        await asyncio.sleep(0.002)
+
+
+@pytest_asyncio.fixture
+async def watchdog():
+    """stream_watchdog running every millisecond with refresh_stream_url mocked."""
+    with patch.object(wl, "STREAM_CHECK_INTERVAL", 0.001), \
+         patch.object(wl, "refresh_stream_url", new=AsyncMock(return_value=False)) as refresh:
+        task = asyncio.create_task(wl.stream_watchdog())
+        try:
+            yield refresh
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+
+class TestStreamWatchdog:
+    @pytest.mark.asyncio
+    async def test_stale_feed_checks_the_stream_link(self, watchdog):
+        await _wait_for(lambda: watchdog.await_count >= 2)
+
+    @pytest.mark.asyncio
+    async def test_live_feed_is_left_alone(self, watchdog):
+        with open(os.environ["GIRA_FEED_FILE"], "w") as f:
+            f.write("fps=15.0\nspeed=1.00x\nframes=30\n")
+        watchdog.reset_mock()
+        await asyncio.sleep(0.03)
+        watchdog.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_no_check_while_a_ring_call_runs(self, watchdog):
+        await wl.call_lock.acquire()
+        try:
+            await asyncio.sleep(0.005)                 # a check already running may finish
+            watchdog.reset_mock()
+            await asyncio.sleep(0.03)
+            watchdog.assert_not_awaited()              # a restart would cut the call's video
+        finally:
+            wl.call_lock.release()
+        await _wait_for(lambda: watchdog.await_count >= 1)
+
+    @pytest.mark.asyncio
+    async def test_no_check_while_a_panel_session_runs(self, panel_env, watchdog):
+        await wl.on_baresip_event("g1", _ev("CALL_INCOMING"))
+        await asyncio.sleep(0.005)
+        watchdog.reset_mock()
+        await asyncio.sleep(0.03)
+        watchdog.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_failing_check_is_logged_and_retried(self, watchdog, caplog):
+        watchdog.side_effect = [RuntimeError("protect exploded"), False, False]
+        watchdog.reset_mock(return_value=False)
+        await _wait_for(lambda: watchdog.await_count >= 3)
+        assert "stream watchdog failed" in caplog.text and "protect exploded" in caplog.text

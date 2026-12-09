@@ -14,6 +14,7 @@ automatically and forwards every event to a callback.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import json
 import logging
@@ -167,10 +168,8 @@ class BaresipClient:
             self._probe_task.cancel()
         if self._task:
             self._task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._task
-            except (asyncio.CancelledError, Exception):
-                pass
             self._task = None
         self._drop_connection()
 
@@ -267,10 +266,8 @@ class BaresipClient:
         self._connected.clear()
         was_connected = self._writer is not None
         if self._writer:
-            try:
+            with contextlib.suppress(Exception):
                 self._writer.close()
-            except Exception:
-                pass
         self._writer = None
         for fut in self._pending.values():
             if not fut.done():
