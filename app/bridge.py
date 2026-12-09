@@ -541,8 +541,9 @@ def _invalidate_status() -> None:
     _status_gen += 1
 
 
-def _compute_system_status(ffmpeg: str, g1: str, g2: str) -> str:
-    statuses = [ffmpeg, g1, g2]
+def _compute_system_status(ffmpeg: str, g1: str, g2: str, panel2: bool = True) -> str:
+    """Overall state; the baresip of panel 2 only counts when panel 2 is configured."""
+    statuses = [ffmpeg, g1, g2] if panel2 else [ffmpeg, g1]
     if all(s == "active" for s in statuses):
         return "online"
     if all(s != "active" for s in statuses):
@@ -554,7 +555,11 @@ async def get_system_status() -> str:
     s = await fetch_all_statuses()
     return _compute_system_status(s.get("ffmpeg_loopback", "unknown"),
                                   s.get("baresip_g1", "unknown"),
-                                  s.get("baresip_g2", "unknown"))
+                                  s.get("baresip_g2", "unknown"), _panel2_configured())
+
+
+def _panel2_configured() -> bool:
+    return bool(cached_config.get("G1_PANEL_2_SIP"))
 
 
 def call_in_progress() -> bool:
@@ -673,16 +678,45 @@ async def fetch_service_logs(service_name: str, lines: int = 200,
     return await asyncio.to_thread(read_service_log, service_name, lines, after_cursor)
 
 
+def _cursor_fits(service_name: str, cursor: str | None) -> bool:
+    """The cursor still points into the same, not shrunk log file."""
+    if not cursor:
+        return False
+    ino, _, off = cursor.partition(":")
+    try:
+        st = os.stat(os.path.join(LOG_DIR, f"{service_name}.log"))
+    except OSError:
+        return False
+    return ino == str(st.st_ino) and off.isdigit() and int(off) <= st.st_size
+
+
 async def _fetch_all_logs_and_status(cursors: dict[str, str] | None = None):
+    """Returns (logs, status, cursors, reset). With cursors only what is new per log;
+    a log listed in reset starts over (no or outdated cursor: rotated, emptied) and
+    its text replaces what the page shows instead of being appended."""
     cur = cursors or {}
+    pairs = list(zip(LOG_SERVICES, LOG_KEYS, strict=True))
+    reset = [k for s, k in pairs if not await asyncio.to_thread(_cursor_fits, s, cur.get(k))]
     log_pairs = await asyncio.gather(
-        *(fetch_service_logs(s, after_cursor=cur.get(k)) for s, k in zip(LOG_SERVICES, LOG_KEYS, strict=True))
+        *(fetch_service_logs(s, after_cursor=cur.get(k)) for s, k in pairs)
     )
     statuses = await fetch_all_statuses()
     logs = {k: pair[0] for k, pair in zip(LOG_KEYS, log_pairs, strict=True)}
     new_cursors = {k: pair[1] for k, pair in zip(LOG_KEYS, log_pairs, strict=True) if pair[1]}
-    status = {k: statuses.get(s, "unknown") for s, k in zip(LOG_SERVICES, LOG_KEYS, strict=True)}
-    return logs, status, new_cursors
+    status = {k: statuses.get(s, "unknown") for s, k in pairs}
+    return logs, status, new_cursors, reset
+
+
+def _parse_cursors(raw: str | None) -> dict[str, str]:
+    if not raw:
+        return {}
+    try:
+        cur = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    if not isinstance(cur, dict):
+        return {}
+    return {k: v for k, v in cur.items() if k in LOG_KEYS and isinstance(v, str)}
 
 
 # -------------------------------------------------------------------
@@ -854,7 +888,8 @@ async def api_status():
         "talkback": {"enabled": cached_config.get("TALKBACK_ENABLED") == "true",
                      "state": talkback.state, "error": talkback.last_error,
                      "panel": talkback.panel},
-        "system": _compute_system_status(ffmpeg, g1, g2),
+        "panel2_configured": _panel2_configured(),
+        "system": _compute_system_status(ffmpeg, g1, g2, _panel2_configured()),
     }
 
 
@@ -957,44 +992,46 @@ async def dashboard(request: Request, msg: str | None = None):
         "fps_choices": VIDEO_FPS_CHOICES,
         "stream_qualities": STREAM_QUALITIES,
         "video_profiles": VIDEO_PROFILES,
-        "panel2_configured": bool(cached_config.get("G1_PANEL_2_SIP")),
+        "panel2_configured": _panel2_configured(),
     })
 
 
 @app.get("/logs", response_class=HTMLResponse)
 async def system_logs(request: Request):
-    logs, status, _ = await _fetch_all_logs_and_status()
-    return templates.TemplateResponse(request, "logs.html", {"logs": logs, "status": status})
+    logs, status, cursors, _ = await _fetch_all_logs_and_status()
+    return templates.TemplateResponse(request, "logs.html",
+                                      {"logs": logs, "status": status, "cursors": cursors})
 
 
 @app.get("/api/logs")
 async def api_logs(cursors: str | None = Query(None)):
-    cur = {}
-    if cursors:
-        try:
-            cur = json.loads(cursors)
-            if not isinstance(cur, dict):
-                cur = {}
-        except (json.JSONDecodeError, TypeError):
-            cur = {}
-    logs, status, new_cursors = await _fetch_all_logs_and_status(cur or None)
-    return {"logs": logs, "status": status, "cursors": new_cursors}
+    logs, status, new_cursors, reset = await _fetch_all_logs_and_status(_parse_cursors(cursors))
+    return {"logs": logs, "status": status, "cursors": new_cursors, "reset": reset}
 
 
 @app.get("/api/logs/stream")
-async def logs_stream(request: Request):
+async def logs_stream(request: Request, cursors: str | None = Query(None)):
+    """Live logs. Every message carries the cursors; a page that reconnects (tab back
+    in front, network blip) passes them and continues seamlessly instead of reloading.
+
+    Message: {"status", "cursors", "full": bool, "reset": [keys], "logs"?: {key: text}}
+    full = every log is replaced; otherwise logs in reset are replaced, the rest appended."""
+    start = _parse_cursors(cursors)
+
     async def event_generator():
-        cursors: dict[str, str] = {}
-        logs, status, new_cursors = await _fetch_all_logs_and_status()
-        cursors.update(new_cursors)
-        yield f"data: {json.dumps({'logs': logs, 'status': status, 'full': True})}\n\n"
-        while not await request.is_disconnected():
-            await asyncio.sleep(SSE_POLL_INTERVAL)
-            logs, status, new_cursors = await _fetch_all_logs_and_status(cursors)
-            cursors.update(new_cursors)
-            payload = {"status": status, "full": False}
-            if any(v for v in logs.values()):
+        cur = dict(start)
+        first = True
+        while first or not await request.is_disconnected():
+            if not first:
+                await asyncio.sleep(SSE_POLL_INTERVAL)
+            logs, status, new_cursors, reset = await _fetch_all_logs_and_status(cur or None)
+            cur.update(new_cursors)
+            full = first and not start
+            payload = {"status": status, "cursors": cur, "full": full,
+                       "reset": [] if full else reset}
+            if full or any(logs.values()) or reset:
                 payload["logs"] = logs
+            first = False
             yield f"data: {json.dumps(payload)}\n\n"
     return StreamingResponse(event_generator(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache"})

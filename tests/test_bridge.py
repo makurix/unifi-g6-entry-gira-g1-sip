@@ -1,5 +1,6 @@
 """Tests for bridge.py."""
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -1323,3 +1324,114 @@ def test_large_log_burst_is_delivered_completely():
         if text:
             got += text.split("\n")
     assert got == lines                          # nothing skipped, nothing doubled
+
+
+# ---------------------------------------------------------------- external review, phase 3
+@pytest.mark.parametrize("vals,panel2,expected", [
+    (("active", "active", "failed"), False, "online"),     # panel 2 unused: its baresip does not count
+    (("active", "active", "failed"), True, "degraded"),
+    (("failed", "failed", "active"), False, "offline"),
+])
+def test_system_status_ignores_an_unused_panel_2(vals, panel2, expected):
+    assert wl._compute_system_status(*vals, panel2=panel2) == expected
+
+
+@pytest.mark.asyncio
+async def test_status_tells_whether_panel_2_is_configured(client):
+    wl.cached_config["G1_PANEL_2_SIP"] = ""
+    assert (await client.get("/api/status")).json()["panel2_configured"] is False
+    wl.cached_config["G1_PANEL_2_SIP"] = "sip:p2@192.168.1.22"
+    try:
+        assert (await client.get("/api/status")).json()["panel2_configured"] is True
+    finally:
+        wl.cached_config["G1_PANEL_2_SIP"] = ""
+
+
+class _Req:
+    """Request stand-in for the log stream: connected for `polls` more messages."""
+    def __init__(self, polls):
+        self.polls = polls
+
+    async def is_disconnected(self):
+        self.polls -= 1
+        return self.polls < 0
+
+
+async def _stream(cursors=None, polls=0):
+    with patch.object(wl, "SSE_POLL_INTERVAL", 0):
+        resp = await wl.logs_stream(_Req(polls), cursors=json.dumps(cursors) if cursors else None)
+        return [json.loads(chunk.removeprefix("data: ")) async for chunk in resp.body_iterator]
+
+
+class TestLogStream:
+    def _write(self, name, text, mode="w"):
+        with open(os.path.join(LOGS, f"{name}.log"), mode) as f:
+            f.write(text)
+
+    @pytest.mark.asyncio
+    async def test_first_message_is_complete_and_carries_cursors(self):
+        self._write("bridge", "one\ntwo\n")
+        msgs = await _stream()
+        assert msgs[0]["full"] is True and msgs[0]["logs"]["bridge"] == "one\ntwo"
+        assert msgs[0]["cursors"]["bridge"]
+
+    @pytest.mark.asyncio
+    async def test_reconnect_with_cursors_continues_seamlessly(self):
+        self._write("bridge", "old 1\nold 2\n")
+        cursors = (await _stream())[0]["cursors"]
+        self._write("bridge", "new while the tab was hidden\n", mode="a")
+        msg = (await _stream(cursors))[0]
+        assert msg["full"] is False
+        assert msg["logs"]["bridge"] == "new while the tab was hidden"   # no reload of old lines
+        assert "bridge" not in msg["reset"]
+
+    @pytest.mark.asyncio
+    async def test_rotated_log_is_replaced_not_appended(self):
+        self._write("bridge", "x\n" * 50)
+        cursors = (await _stream())[0]["cursors"]
+        self._write("bridge", "after rotation\n")          # shorter file = rotated / emptied
+        msg = (await _stream(cursors))[0]
+        assert "bridge" in msg["reset"] and msg["logs"]["bridge"] == "after rotation"
+
+    @pytest.mark.asyncio
+    async def test_later_messages_only_bring_new_lines(self):
+        self._write("bridge", "a\n")
+        msgs = await _stream(polls=1)
+        assert len(msgs) == 2 and msgs[1]["full"] is False and "logs" not in msgs[1]
+
+    @pytest.mark.asyncio
+    async def test_bad_cursors_mean_a_fresh_start(self):
+        self._write("bridge", "a\n")
+        with patch.object(wl, "SSE_POLL_INTERVAL", 0):
+            resp = await wl.logs_stream(_Req(0), cursors="{broken")
+            msg = json.loads([c async for c in resp.body_iterator][0].removeprefix("data: "))
+        assert msg["full"] is True
+
+    @pytest.mark.asyncio
+    async def test_api_logs_reports_resets(self, client):
+        self._write("bridge", "x\n" * 20)
+        cur = (await client.get("/api/logs")).json()["cursors"]
+        self._write("bridge", "y\n")
+        d = (await client.get("/api/logs", params={"cursors": json.dumps(cur)})).json()
+        assert "bridge" in d["reset"] and d["logs"]["bridge"] == "y"
+
+
+class TestPages:
+    @pytest.mark.asyncio
+    async def test_dashboard_shows_the_size_and_gain_of_the_saved_settings(self, client):
+        wl.cached_config.update({"VIDEO_PROFILE": "qvga", "TALKBACK_GAIN_DB": "3"})
+        try:
+            html = (await client.get("/")).text
+        finally:
+            wl.cached_config.update({"VIDEO_PROFILE": "vga", "TALKBACK_GAIN_DB": "0"})
+        assert '<span id="vsize">320×240</span>' in html
+        assert ">+3 dB</output>" in html
+
+    @pytest.mark.asyncio
+    async def test_logs_page_hands_its_read_positions_to_the_live_stream(self, client):
+        with open(os.path.join(LOGS, "bridge.log"), "w") as f:
+            f.write("hello </script><script>alert(1)</script>\n")
+        html = (await client.get("/logs")).text
+        block = html.split('id="logCursors">', 1)[1].split("</script>", 1)[0]
+        assert json.loads(block)["bridge"]               # valid JSON with the cursor
+        assert "<script>alert(1)" not in html            # log text stays escaped

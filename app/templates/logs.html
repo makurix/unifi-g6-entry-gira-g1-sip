@@ -315,6 +315,8 @@ grid-template-columns: 1fr;
 </div>
 
 <!-- Log Windows -->
+<!-- read positions of the logs shown below; the live stream continues from here -->
+<script type="application/json" id="logCursors">{{ cursors | tojson }}</script>
 <div class="log-grid">
     <div class="log-card">
         <div class="log-header">
@@ -407,10 +409,37 @@ grid-template-columns: 1fr;
     const VALID_SVC_STATUSES = ['active', 'activating', 'inactive', 'failed', 'unknown'];
     const MAX_LINES = 2000;   // per log - a page left open for days must not grow without end
     const STATUS_KEYS = ['bridge', 'ffmpeg', 'baresip_g1', 'baresip_g2'];
+    const NO_LOGS_TEXT = 'No logs available.';   // the server's text for a missing/empty log
+    const RECONNECT_DELAY_MS = 3000;
+
+    // Latest read position per log ({key: cursor}); passed when the stream (re)starts
+    // so it continues with new lines instead of reloading the tails
+    let logCursors = {};
+    try {
+        const parsed = JSON.parse(document.getElementById('logCursors').textContent || '{}');
+        if (parsed && typeof parsed === 'object') logCursors = parsed;
+    } catch (e) { console.error('Bad log cursors:', e); }
+
+    function storeCursors(cursors) {
+        if (cursors && typeof cursors === 'object') logCursors = Object.assign({}, cursors);
+    }
+
+    // Replace a pane's content; an empty log shows the placeholder, marked via
+    // data-placeholder so a later append replaces it instead of adding below it
+    function setLogBody(pre, text) {
+        if (text === '' || text === NO_LOGS_TEXT) {
+            if (pre.dataset.placeholder === '1') return;   // already shown
+            pre.innerHTML = highlightLog(NO_LOGS_TEXT);
+            pre.dataset.placeholder = '1';
+        } else {
+            pre.innerHTML = highlightLog(text);
+            delete pre.dataset.placeholder;
+        }
+    }
 
     // Initial highlight + scroll to bottom
     document.querySelectorAll('pre.log-body').forEach(pre => {
-        pre.innerHTML = highlightLog(pre.textContent);
+        setLogBody(pre, pre.textContent);
         pre.scrollTop = pre.scrollHeight;
     });
 
@@ -427,59 +456,85 @@ grid-template-columns: 1fr;
         });
     }
 
-    // Update log bodies (full replace or append for incremental)
-    function updateLogBodies(logsData, append) {
+    // Update log bodies. append=false: every pane is replaced. append=true: panes
+    // listed in resetKeys (log rotated/emptied) are replaced, even with '', the
+    // others get their new lines appended.
+    function updateLogBodies(logsData, append, resetKeys) {
+        const reset = resetKeys || [];
         document.querySelectorAll('pre.log-body').forEach(pre => {
             const key = pre.dataset.log;
             const text = logsData[key];
-            if (text === undefined || text === '') return;
+            if (text === undefined) return;
+            const replace = !append || reset.includes(key);
+            if (!replace && text === '') return;
             const wasAtBottom = (pre.scrollHeight - pre.scrollTop - pre.clientHeight) < 30;
-            if (append) {
+            if (replace || pre.dataset.placeholder === '1') {
+                setLogBody(pre, text);
+            } else {
                 // append without re-parsing everything shown so far
                 pre.insertAdjacentHTML('beforeend', '\n' + highlightLog(text));
-                let extra = pre.childElementCount - MAX_LINES;
-                while (extra-- > 0) {
-                    const first = pre.firstElementChild;
-                    if (first.nextSibling && first.nextSibling.nodeType === Node.TEXT_NODE) first.nextSibling.remove();
-                    first.remove();
-                }
-            } else {
-                pre.innerHTML = highlightLog(text);
+            }
+            let extra = pre.childElementCount - MAX_LINES;
+            while (extra-- > 0) {
+                const first = pre.firstElementChild;
+                if (first.nextSibling && first.nextSibling.nodeType === Node.TEXT_NODE) first.nextSibling.remove();
+                first.remove();
             }
             if (wasAtBottom) pre.scrollTop = pre.scrollHeight;
-            applyFilter();  // Re-apply active filter
         });
+        // Re-apply an active filter once for all panes (new lines are never hidden,
+        // so without a filter there is nothing to do)
+        if (filterQuery()) applyFilter();
     }
 
-    // Fetch-based log refresh (fallback when SSE is off)
+    // Fetch-based log refresh (manual "Refresh" button): full tails
     async function refreshLogs() {
         try {
             const r = await fetch('/api/logs');
             const d = await r.json();
             if (d.logs) updateLogBodies(d.logs, false);
             if (d.status) updateServiceStatus(d.status);
+            storeCursors(d.cursors);
+            // a running stream still sits at its old position and would append lines
+            // the refreshed tails already contain: restart it from the new cursors
+            if (eventSource) { stopSSE(); startSSE(); }
         } catch (e) { console.error('Log refresh failed:', e); }
     }
 
     // live streaming (server-sent events)
     let eventSource = null;
+    let reconnectTimer = null;
 
     function startSSE() {
+        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
         if (eventSource) return;
-        eventSource = new EventSource('/api/logs/stream');
-        eventSource.onmessage = (event) => {
+        const es = new EventSource('/api/logs/stream?cursors=' + encodeURIComponent(JSON.stringify(logCursors)));
+        eventSource = es;
+        es.onmessage = (event) => {
+            if (es !== eventSource) return;   // late event of a closed stream
             try {
                 const d = JSON.parse(event.data);
                 if (d.status) updateServiceStatus(d.status);
-                if (d.logs) updateLogBodies(d.logs, !d.full);
+                if (d.logs) updateLogBodies(d.logs, !d.full, d.reset);
+                storeCursors(d.cursors);
             } catch (e) { console.error('SSE parse error:', e); }
         };
-        eventSource.onerror = () => {
-            // SSE reconnects automatically; no action needed
+        es.onerror = () => {
+            if (es !== eventSource) return;
+            // EventSource would reconnect by itself, but with its original URL (old
+            // cursors -> lines twice). Reconnect ourselves with the current cursors.
+            stopSSE();
+            if (autoActive && !document.hidden) {
+                reconnectTimer = setTimeout(() => {
+                    reconnectTimer = null;
+                    if (autoActive && !document.hidden) startSSE();
+                }, RECONNECT_DELAY_MS);
+            }
         };
     }
 
     function stopSSE() {
+        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
         if (eventSource) { eventSource.close(); eventSource = null; }
     }
 
@@ -523,8 +578,12 @@ grid-template-columns: 1fr;
     }
 
     // client-side log filtering
+    function filterQuery() {
+        return (document.getElementById('logFilter').value || '').toLowerCase();
+    }
+
     function applyFilter() {
-        const query = (document.getElementById('logFilter').value || '').toLowerCase();
+        const query = filterQuery();
         document.querySelectorAll('pre.log-body .log-line').forEach(span => {
             if (!query) {
                 span.classList.remove('log-line-hidden');

@@ -247,7 +247,8 @@ select.form-input option { background: #1c1c1e; color: var(--text); }
                         <option value="medium" {% if config.PROTECT_STREAM_QUALITY=='medium' %}selected{% endif %}>Medium (720×960 on the G6 Entry, recommended)</option>
                         <option value="high" {% if config.PROTECT_STREAM_QUALITY=='high' %}selected{% endif %}>High (no gain on the panel, most CPU load)</option>
                     </select>
-                    <div class="form-hint">The panel always receives 640×480. Medium is already larger than that, so High only adds load and a little delay.</div>
+                    {% set vp = video_profiles[config.VIDEO_PROFILE] if config.VIDEO_PROFILE in video_profiles else {'width': 640, 'height': 480} %}
+                    <div class="form-hint">The panel always receives <span id="vsize">{{ vp.width }}×{{ vp.height }}</span> (see “Video to the panel”). Medium is already larger than that, so High only adds load and a little delay.</div>
                 </div>
                 <div class="form-row">
                     <div class="form-group">
@@ -267,8 +268,8 @@ select.form-input option { background: #1c1c1e; color: var(--text); }
                 <div class="form-hint" style="margin:-8px 0 16px">Frame rate: use what the G1 requests – see the baresip log line “Set video encoder … fps”.</div>
                 <div class="form-group">
                     <label class="form-label" for="vprof">Video to the panel</label>
-                    <select id="vprof" name="VIDEO_PROFILE" class="form-input">
-                        {% for key, p in video_profiles.items() %}<option value="{{ key }}" {% if config.VIDEO_PROFILE==key %}selected{% endif %}>{{ p.label }}</option>{% endfor %}
+                    <select id="vprof" name="VIDEO_PROFILE" class="form-input" onchange="updateProfileUi()">
+                        {% for key, p in video_profiles.items() %}<option value="{{ key }}" data-size="{{ p.width }}×{{ p.height }}" {% if config.VIDEO_PROFILE==key %}selected{% endif %}>{{ p.label }}</option>{% endfor %}
                     </select>
                     <div class="form-hint">The 1st-gen G1 (1 GHz single core) decodes VGA or QVGA much faster than larger sizes.</div>
                 </div>
@@ -314,7 +315,7 @@ select.form-input option { background: #1c1c1e; color: var(--text); }
                     <div class="range-row">
                         <input type="range" id="gain" name="TALKBACK_GAIN_DB" min="-12" max="15" step="1"
                             value="{{ config.TALKBACK_GAIN_DB }}" oninput="gainOut.value=(this.value>0?'+':'')+this.value+' dB'">
-                        <output id="gainOut" style="min-width:52px">{{ config.TALKBACK_GAIN_DB }} dB</output>
+                        <output id="gainOut" style="min-width:52px">{{ '+' if config.TALKBACK_GAIN_DB|float > 0 else '' }}{{ config.TALKBACK_GAIN_DB }} dB</output>
                     </div>
                 </div>
             </div>
@@ -377,8 +378,8 @@ select.form-input option { background: #1c1c1e; color: var(--text); }
 
     function setFeed(d) {
         // live frame rate of the video handed to the panels (measured, not configured)
-        if (d.ffmpeg !== 'active') return;
         const f = d.feed, st = $('st-ffmpeg');
+        if (d.ffmpeg !== 'active') { st.title = ''; return; }   // drop the last fps/speed tooltip
         if (!f) { setRow('ffmpeg', 'dot-activating', 'No frames'); st.title = 'FFmpeg runs but delivers no video – see the FFmpeg log.'; return; }
         const txt = `${f.fps.toFixed(1)} fps`;
         setRow('ffmpeg', f.slow ? 'dot-failed' : 'dot-active', f.slow ? `Too slow: ${txt}` : txt);
@@ -388,7 +389,12 @@ select.form-input option { background: #1c1c1e; color: var(--text); }
 
     function setMeter(id, pct, text, warnAt, critAt) {
         const m = $(id);
-        if (pct == null) { m.querySelector('.val').textContent = 'n/a'; return; }
+        if (pct == null) {
+            m.className = 'meter';
+            m.querySelector('i').style.width = '0';
+            m.querySelector('.val').textContent = 'n/a';
+            return;
+        }
         m.className = 'meter' + (pct >= critAt ? ' crit' : pct >= warnAt ? ' warn' : '');
         m.querySelector('i').style.width = Math.min(100, Math.max(0, pct)) + '%';
         m.querySelector('.val').textContent = text;
@@ -464,10 +470,12 @@ select.form-input option { background: #1c1c1e; color: var(--text); }
             setFeed(d);
             setPi(d);
             setComp('g1', d.baresip_g1, d.ctrl_g1);
-            setComp('g2', d.baresip_g2, d.ctrl_g2, PANEL2);
+            // follows the saved settings without a reload; PANEL2 is the value at page load
+            setComp('g2', d.baresip_g2, d.ctrl_g2, d.panel2_configured ?? PANEL2);
             busy = setCall(d);
             setProtect(d);
             previewOn = !!d.preview;
+            if (!previewOn) showPreview(false);
         } catch (e) {
             if (++failCount >= 3) {
                 $('status-pill').className = 'status-pill status-stale';
@@ -513,6 +521,16 @@ select.form-input option { background: #1c1c1e; color: var(--text); }
             catch (e) { throw new Error('HTTP ' + r.status + ': ' + text.slice(0, 150)); }
             if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
             const current = sel.value;
+            if (!d.cameras.length) {
+                // keep a saved camera instead of silently dropping it; otherwise show a placeholder
+                if (!current) {
+                    const o = new Option('No cameras found', '');
+                    o.disabled = true; o.selected = true;
+                    sel.replaceChildren(o);
+                }
+                hint.textContent = 'No cameras found on this console.' + (current ? ' The saved camera is kept.' : '');
+                return;
+            }
             sel.innerHTML = '';
             for (const c of d.cameras) {
                 const o = document.createElement('option');
@@ -521,25 +539,45 @@ select.form-input option { background: #1c1c1e; color: var(--text); }
                 if (c.id === current) o.selected = true;
                 sel.appendChild(o);
             }
-            hint.textContent = d.cameras.length + ' cameras · 🔊 = has a speaker (needed for talking to the door). Save to apply.';
+            // the saved camera is not on this console (any more): keep it selected and say so,
+            // instead of silently switching to the first camera of the list
+            const missing = current && !d.cameras.some(c => c.id === current);
+            if (missing) {
+                const o = new Option('Saved camera (not found on this console)', current, true, true);
+                sel.prepend(o);
+                sel.value = current;
+            }
+            hint.textContent = d.cameras.length + ' cameras · 🔊 = has a speaker (needed for talking to the door). ' +
+                (missing ? 'The saved camera was not found - pick one and save. ' : '') + 'Save to apply.';
         } catch (e) {
             hint.textContent = 'Error: ' + e.message;
         }
     }
 
+    function showPreview(on) {
+        $('preview-img').hidden = !on; $('preview-badge').hidden = !on; $('preview-empty').hidden = on;
+    }
+
     function refreshPreview() {
-        if (document.hidden || !previewOn) return;
+        if (document.hidden) return;
+        if (!previewOn) { showPreview(false); return; }   // no live picture: do not keep the last frame
         const img = new Image();
         img.onload = () => {
+            if (!previewOn) return;                        // feed stopped while loading
             $('preview-img').src = img.src;
-            $('preview-img').hidden = false; $('preview-badge').hidden = false; $('preview-empty').hidden = true;
+            showPreview(true);
         };
-        img.onerror = () => { $('preview-img').hidden = true; $('preview-badge').hidden = true; $('preview-empty').hidden = false; };
+        img.onerror = () => showPreview(false);
         img.src = '/api/preview.jpg?t=' + Date.now();
     }
 
     function updateLayoutUi() {
         $('crop-group').hidden = $('layout').value !== 'portrait_face';
+    }
+
+    function updateProfileUi() {
+        const o = $('vprof').selectedOptions[0];
+        if (o && o.dataset.size) $('vsize').textContent = o.dataset.size;
     }
 
     function handleSave(form) {
@@ -556,6 +594,7 @@ select.form-input option { background: #1c1c1e; color: var(--text); }
     })();
 
     updateLayoutUi();
+    updateProfileUi();
     poll().then(refreshPreview);
     setInterval(refreshPreview, 2000);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) { poll(); refreshPreview(); } });
