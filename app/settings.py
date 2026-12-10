@@ -3,7 +3,7 @@ import os
 
 from dotenv import dotenv_values
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 CONFIG_FILE = os.getenv("GIRA_CONFIG_FILE", "/data/config.env")
 
