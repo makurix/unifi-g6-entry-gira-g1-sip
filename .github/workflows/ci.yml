@@ -12,8 +12,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -28,15 +28,89 @@ jobs:
       - name: Lint (ruff)
         run: ruff check .
       - name: Lint shell scripts
-        run: shellcheck -S warning scripts/*.sh docker/entrypoint.sh host-setup.sh
+        run: shellcheck -S warning scripts/*.sh docker/entrypoint.sh host-setup.sh tests/ci/*.sh
       - name: Unit tests
         run: pytest -q
+
+  integration:
+    # real SIP calls between two baresip instances (tests/integration_baresip.py)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # fixed path: the prefix is compiled into baresip (module/share path, RPATH),
+      # so a cached build only works when restored to the same place
+      BARESIP_PREFIX: /home/runner/baresip
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            app/requirements.txt
+            requirements-dev.txt
+      # build deps as in the Dockerfile's build stage (the runtime libs come with them),
+      # ffmpeg for the talkback/feed parts of the test
+      - name: Install build dependencies and FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake git pkg-config ca-certificates \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+            libavfilter-dev libavdevice-dev \
+            libasound2-dev libv4l-dev libssl-dev zlib1g-dev \
+            ffmpeg
+      - name: Read the baresip versions from the Dockerfile
+        id: versions
+        run: bash tests/ci/build_baresip.sh --print-versions | tee -a "$GITHUB_OUTPUT"
+      - name: Restore the baresip build
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.BARESIP_PREFIX }}
+          key: baresip-ubuntu24.04-${{ runner.arch }}-re-${{ steps.versions.outputs.re }}-baresip-${{ steps.versions.outputs.baresip }}-${{ hashFiles('tests/ci/build_baresip.sh') }}
+      - name: Build libre + baresip
+        if: steps.cache.outputs.cache-hit != 'true'
+        timeout-minutes: 15
+        run: bash tests/ci/build_baresip.sh "$BARESIP_PREFIX"
+      # saved right after the build, so a failing test does not cost a rebuild next time
+      - name: Save the baresip build
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.BARESIP_PREFIX }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      # also catches a cached build that no longer links against the runner's libraries
+      - name: Check the baresip install
+        run: bash tests/ci/build_baresip.sh --verify "$BARESIP_PREFIX"
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Integration test (real baresip)
+        timeout-minutes: 8
+        shell: bash        # -o pipefail: the test's exit code survives the tee
+        env:
+          PYTHONUNBUFFERED: "1"
+          TMPDIR: ${{ runner.temp }}/it
+        run: |
+          mkdir -p "$TMPDIR"
+          export BARESIP_BIN="$BARESIP_PREFIX/bin/baresip"
+          export BARESIP_MODULES="$BARESIP_PREFIX/lib/baresip/modules"
+          export LD_LIBRARY_PATH="$BARESIP_PREFIX/lib"
+          python tests/integration_baresip.py | tee "$TMPDIR/result.txt"
+          grep -q "^RESULT: ALL OK$" "$TMPDIR/result.txt"
+      - name: Upload the baresip/app logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: integration-logs
+          path: ${{ runner.temp }}/it
+          retention-days: 7
 
   image:
     # native arm64, like the Raspberry Pi 5 (free for public repositories)
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       # compiles baresip from source; the Dockerfile fails if a required module is missing
       - name: Build the container image
         run: docker build -t gira-bridge:ci .

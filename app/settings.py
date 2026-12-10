@@ -1,6 +1,8 @@
 """Shared defaults for the Python app and the shell scripts."""
 import os
 
+from dotenv import dotenv_values
+
 VERSION = "1.0.0"
 
 CONFIG_FILE = os.getenv("GIRA_CONFIG_FILE", "/data/config.env")
@@ -51,3 +53,17 @@ def clean(cfg: dict) -> dict:
     if cfg.get("PROTECT_STREAM_QUALITY") not in STREAM_QUALITIES:
         cfg["PROTECT_STREAM_QUALITY"] = DEFAULTS["PROTECT_STREAM_QUALITY"]
     return cfg
+
+
+def load() -> dict:
+    """The config for the web app and the shell scripts alike.
+    Precedence: config file > process environment > defaults."""
+    file_values = dotenv_values(CONFIG_FILE) if os.path.exists(CONFIG_FILE) else {}
+    cfg = {}
+    for key, default in DEFAULTS.items():
+        val = file_values.get(key)
+        if val is None:
+            val = os.getenv(key, default)
+        cfg[key] = (val or "").strip()
+    cfg["DEBUG_LOGGING"] = cfg["DEBUG_LOGGING"].lower()
+    return clean(cfg)

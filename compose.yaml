@@ -14,9 +14,9 @@ services:
       - /dev/video99:/dev/video99   # v4l2loopback (Panel 2)
       - /dev/snd:/dev/snd           # ALSA loopback (camera audio)
     volumes:
-      - ./data:/data                # config.env, logs, generated baresip configs
+      - ./data:/data                # config.env, generated baresip configs
     tmpfs:
-      - /run/gira:size=4m           # live feed stats (RAM, spares the SD card)
+      - /run/gira:size=24m          # log files of the dashboard + feed stats (RAM, spares the SD card)
     security_opt:
       - no-new-privileges:true
     environment:

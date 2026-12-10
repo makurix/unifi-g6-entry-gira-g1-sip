@@ -144,9 +144,7 @@ class ProtectClient:
                 continue
             ff = c.get("featureFlags") or {}
             cams.append({"id": c.get("id"), "name": c.get("name") or c.get("id"),
-                         "state": c.get("state"), "hasSpeaker": bool(ff.get("hasSpeaker")),
-                         "hasMic": bool(ff.get("hasMic")),
-                         "hasPackageCamera": bool(c.get("hasPackageCamera"))})
+                         "state": c.get("state"), "hasSpeaker": bool(ff.get("hasSpeaker"))})
         return cams
 
     async def get_rtsp_url(self, camera_id: str, quality: str = "low") -> str:
@@ -165,7 +163,11 @@ class ProtectClient:
             url = data.get(quality) if isinstance(data, dict) else None
         if not url:
             raise ProtectError(f"Protect returned no '{quality}' stream")
-        return normalize_rtsp_url(url)
+        url = normalize_rtsp_url(str(url))
+        # the link becomes FFmpeg's input: nothing but a camera stream may get there
+        if not re.fullmatch(r"rtsps?://\S+", url):
+            raise ProtectError(f"Protect returned an unexpected '{quality}' stream link")
+        return url
 
     async def create_talkback(self, camera_id: str) -> TalkbackSession:
         resp = await self._request("POST", f"/v1/cameras/{camera_id}/talkback-session")

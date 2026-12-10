@@ -325,15 +325,6 @@ class TestTriggerSipCalls:
 
 # ---------------------------------------------------------------- supervisor
 class TestSupervisor:
-    def test_parse_status(self):
-        out = ("baresip_g1                       RUNNING   pid 12, uptime 0:01:00\n"
-               "baresip_g2                       FATAL     Exited too quickly\n"
-               "ffmpeg_loopback                  STARTING  \n"
-               "bridge                           STOPPED   Not started\n")
-        assert wl.parse_supervisor_status(out) == {
-            "baresip_g1": "active", "baresip_g2": "failed",
-            "ffmpeg_loopback": "activating", "bridge": "inactive"}
-
     @pytest.mark.parametrize("vals,expected", [
         (("active", "active", "active"), "online"),
         (("failed", "inactive", "unknown"), "offline"),
@@ -373,11 +364,11 @@ class TestSupervisor:
 
     @pytest.mark.asyncio
     async def test_status_cached(self):
-        with patch.object(wl, "_supervisorctl",
-                          new=AsyncMock(return_value=(0, "baresip_g1 RUNNING x\n"))) as sc:
+        with patch.object(wl, "_supervisor_states_sync",
+                          return_value={"baresip_g1": "active"}) as states:
             await wl.fetch_all_statuses()
             assert (await wl.fetch_all_statuses())["baresip_g1"] == "active"
-        assert sc.await_count == 1
+        assert states.call_count == 1
 
 
 # ---------------------------------------------------------------- logs
@@ -387,15 +378,16 @@ class TestLogs:
             f.write(text)
 
     def test_missing_file(self):
-        assert wl.read_service_log("nope") == ("No logs available.", None)
+        assert wl.read_service_log("nope") == ("No logs available.", None, True)
 
     def test_tail_and_incremental(self):
         self._write("baresip_g1", "".join(f"line {i}\n" for i in range(500)))
-        text, cur = wl.read_service_log("baresip_g1", lines=3)
+        text, cur, reset = wl.read_service_log("baresip_g1", lines=3)
+        assert reset
         assert text == "line 497\nline 498\nline 499"
         self._write("baresip_g1", "new 1\nnew 2\n", mode="a")
-        text2, cur2 = wl.read_service_log("baresip_g1", after_cursor=cur)
-        assert text2 == "new 1\nnew 2"
+        text2, cur2, reset = wl.read_service_log("baresip_g1", after_cursor=cur)
+        assert text2 == "new 1\nnew 2" and not reset
         assert wl.read_service_log("baresip_g1", after_cursor=cur2)[0] == ""
 
     def test_ansi_codes_removed(self):
@@ -404,10 +396,10 @@ class TestLogs:
 
     def test_truncated_file_returns_tail(self):
         self._write("ffmpeg_loopback", "a\n" * 100)
-        _, cur = wl.read_service_log("ffmpeg_loopback")
+        _, cur, _ = wl.read_service_log("ffmpeg_loopback")
         self._write("ffmpeg_loopback", "fresh\n")
-        text, _ = wl.read_service_log("ffmpeg_loopback", after_cursor=cur)
-        assert text == "fresh"
+        text, _, reset = wl.read_service_log("ffmpeg_loopback", after_cursor=cur)
+        assert text == "fresh" and reset
 
 
 # ---------------------------------------------------------------- endpoints
@@ -578,7 +570,7 @@ class TestEndpoints:
             with patch.object(wl.asyncio, "create_subprocess_exec") as spawn:
                 r = await client.get("/api/preview.jpg")
             spawn.assert_not_called()
-            assert r.content == b"\xff\xd8old"
+            assert r.status_code == 404           # no old frame shown as live
         finally:
             wl.active_session = None
             wl._preview_cache.update(t=0.0, data=None)
@@ -643,10 +635,8 @@ class FakeProtect:
         return f"rtsp://192.168.30.1:7447/Alias-{quality}"
 
     async def list_cameras(self):
-        return [{"id": "bbbbbbbbbbbb", "name": "Garden", "state": "CONNECTED", "hasSpeaker": False,
-                 "hasMic": True, "hasPackageCamera": False},
-                {"id": "aaaaaaaaaaaa", "name": "G6 Entry", "state": "CONNECTED", "hasSpeaker": True,
-                 "hasMic": True, "hasPackageCamera": True}]
+        return [{"id": "bbbbbbbbbbbb", "name": "Garden", "state": "CONNECTED", "hasSpeaker": False},
+                {"id": "aaaaaaaaaaaa", "name": "G6 Entry", "state": "CONNECTED", "hasSpeaker": True}]
 
     async def close(self):
         self.closed = True
@@ -993,7 +983,7 @@ class TestPanelSessions:
         wl._preview_cache.update(t=0.0, data=b"\xff\xd8old")
         try:
             with patch.object(wl.asyncio, "create_subprocess_exec") as spawn:
-                assert await wl.grab_preview() == b"\xff\xd8old"
+                assert await wl.grab_preview() is None    # no old frame shown as live
             spawn.assert_not_called()
         finally:
             wl._preview_cache.update(t=0.0, data=None)
@@ -1052,7 +1042,7 @@ async def test_no_preview_grab_while_a_ring_is_starting():
     await wl.call_lock.acquire()
     try:
         with patch.object(wl.asyncio, "create_subprocess_exec") as spawn_proc:
-            assert await wl.grab_preview() == b"\xff\xd8old"
+            assert await wl.grab_preview() is None
         spawn_proc.assert_not_called()
     finally:
         wl.call_lock.release()
@@ -1129,7 +1119,7 @@ async def test_preview_rechecks_for_a_call_after_waiting_for_the_lock():
                 await asyncio.sleep(0.01)
                 await wl.call_lock.acquire()      # ... and a ring starts meanwhile
             try:
-                assert await waiter == b"\xff\xd8old"
+                assert await waiter is None
             finally:
                 wl.call_lock.release()
         spawn_proc.assert_not_called()            # never opens the camera during a call
@@ -1221,8 +1211,7 @@ async def test_supervisorctl_timeout_leaves_no_process(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_failed_status_is_not_cached():
     wl._invalidate_status()
-    with patch.object(wl, "_supervisor_states_sync", side_effect=OSError("socket")), \
-         patch.object(wl, "_supervisorctl", new=AsyncMock(side_effect=OSError("no"))):
+    with patch.object(wl, "_supervisor_states_sync", side_effect=OSError("socket")):
         assert await wl.fetch_all_statuses() == {}
     with patch.object(wl, "_supervisor_states_sync", return_value={"bridge": "active"}):
         assert await wl.fetch_all_statuses() == {"bridge": "active"}   # asked again
@@ -1345,13 +1334,13 @@ def test_large_log_burst_is_delivered_completely():
     path = os.path.join(LOGS, "baresip_g2.log")
     with open(path, "w") as f:
         f.write("start\n")
-    _, cur = wl.read_service_log("baresip_g2")
+    _, cur, _ = wl.read_service_log("baresip_g2")
     lines = [f"line {i:06d} " + "x" * 80 for i in range(6000)]       # ~550 KiB at once
     with open(path, "a") as f:
         f.write("\n".join(lines) + "\n")
     got = []
     for _ in range(5):
-        text, cur = wl.read_service_log("baresip_g2", after_cursor=cur)
+        text, cur, _ = wl.read_service_log("baresip_g2", after_cursor=cur)
         if text:
             got += text.split("\n")
     assert got == lines                          # nothing skipped, nothing doubled
@@ -1561,6 +1550,28 @@ class TestCsrf:
         r = await actions.post("/hangup", {"host": "bridge.lan:8080", "origin": "http://bridge.lan:8081"})
         assert r.status_code == 403
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("host,ok", [
+        ("192.168.1.10:5000", True), ("[fd00::1]:5000", True), ("raspberrypi:5000", True),
+        ("Pi.local", True), ("bridge.lan:8080", True), ("pi.home.arpa", True),
+        ("evil.example:5000", False),                  # DNS rebinding: the attacker's own name
+        ("192.168.1.10.evil.example", False), ("local.evil.example", False),
+        ("evil.example.", False),
+    ])
+    async def test_only_local_host_names_are_served(self, actions, client, host, ok):
+        # same origin as far as the browser knows - the Host name itself gives it away
+        r = await actions.post("/hangup", {"host": host, "origin": f"http://{host}"})
+        assert (r.status_code == 303) is ok
+        assert actions.hangup_all.called is ok
+        for path in ("/", "/api/status", "/api/preview.jpg", "/logs"):   # reading, too
+            r = await client.get(path, headers={"host": host})
+            assert (r.status_code != 421) is ok, path
+
+    def test_extra_host_names_come_from_the_environment(self):
+        with patch.object(wl, "EXTRA_HOSTS", frozenset({"door.example.org"})):
+            assert wl._local_host("Door.Example.org:5000")
+            assert not wl._local_host("other.example.org")
+
     def test_every_state_changing_route_is_protected(self):
         """A new POST/PUT/PATCH/DELETE route without the CSRF check fails here, and so does
         a GET route nobody checked for side effects."""
@@ -1672,6 +1683,14 @@ class TestLifespan:
         # only the shutdown's own stop: no cleanup of the panel session was spawned
         assert lifespan_env.order == ["talkback.stop"]
         assert not wl.baresip_clients and not wl.panel_calls
+
+    @pytest.mark.asyncio
+    async def test_shutdown_ends_a_session_opened_on_a_panel(self, lifespan_env):
+        async with wl.app.router.lifespan_context(wl.app):
+            clients = FakeBaresip.instances
+            wl.panel_calls["c1"] = {"instance": "g1", "audio": False, "gen": 0, "tasks": []}
+        # otherwise the camera view runs on in baresip without its time limit
+        assert all(c.commands == ["hangupall"] for c in clients)
 
     @pytest.mark.asyncio
     async def test_shutdown_without_a_call_sends_no_hangup(self, lifespan_env):

@@ -8,6 +8,7 @@ and controls the other processes through supervisord.
 import asyncio
 import contextlib
 import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -22,7 +23,6 @@ import xmlrpc.client
 from contextlib import asynccontextmanager
 from urllib.parse import quote, urlsplit
 
-from dotenv import dotenv_values
 from fastapi import BackgroundTasks, Depends, FastAPI, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
@@ -31,7 +31,8 @@ from pydantic import BaseModel, Field, field_validator
 from baresip_ctrl import BaresipClient
 from call_manager import Panel, RingSession, session_time_limit
 from protect_api import ProtectClient, ProtectError, RingListener
-from settings import CONFIG_FILE, DEFAULTS, STREAM_QUALITIES, VERSION, VIDEO_LAYOUTS, VIDEO_PROFILES, clean
+from settings import CONFIG_FILE, STREAM_QUALITIES, VERSION, VIDEO_LAYOUTS, VIDEO_PROFILES
+from settings import load as load_config
 from sysstats import SysStats
 from talkback import Talkback
 
@@ -39,7 +40,7 @@ from talkback import Talkback
 # Paths & constants
 # -------------------------------------------------------------------
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_DIR = os.getenv("GIRA_LOG_DIR", "/data/logs")
+LOG_DIR = os.getenv("GIRA_LOG_DIR", "/run/gira/logs")
 SUPERVISOR_CONF = os.getenv("GIRA_SUPERVISOR_CONF", "/etc/supervisor/gira.conf")
 SUPERVISOR_SOCK = os.getenv("GIRA_SUPERVISOR_SOCK", "/run/supervisor/supervisor.sock")
 PREVIEW_DEVICE = os.getenv("GIRA_PREVIEW_DEVICE", "/dev/video98")
@@ -89,6 +90,8 @@ VIDEO_FPS_CHOICES = (10, 15, 20, 25, 30)
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("gira-bridge")
+# httpx logs every request at INFO: one line per Protect check, for days during an outage
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # -------------------------------------------------------------------
 # Global state
@@ -126,17 +129,8 @@ def _apply_log_level():
 
 
 def load_config_to_cache():
-    """Config precedence: config file > process environment > defaults."""
     global cached_config
-    file_values = dotenv_values(CONFIG_FILE) if os.path.exists(CONFIG_FILE) else {}
-    cfg = {}
-    for key, default in DEFAULTS.items():
-        val = file_values.get(key)
-        if val is None:
-            val = os.getenv(key, default)
-        cfg[key] = (val or "").strip()
-    cfg["DEBUG_LOGGING"] = cfg["DEBUG_LOGGING"].lower()
-    cached_config = clean(cfg)
+    cached_config = load_config()
     _apply_log_level()
 
 
@@ -316,6 +310,52 @@ async def require_same_origin(request: Request):
 
 
 # -------------------------------------------------------------------
+# DNS rebinding protection: a foreign web page can point its own domain name at this
+# host, and then Origin and Host agree. Such a name is never a local one, so only
+# local Host names are served.
+# -------------------------------------------------------------------
+LOCAL_SUFFIXES = (".local", ".lan", ".home.arpa", ".internal")   # not registrable publicly
+EXTRA_HOSTS = frozenset(h.strip().lower() for h in os.getenv("GIRA_ALLOWED_HOSTS", "").split(",")
+                        if h.strip())
+
+
+def _local_host(host: str) -> bool:
+    """Host header names this machine in the local network: an IP address, a name
+    without a dot, a local suffix or a name from GIRA_ALLOWED_HOSTS."""
+    if not host:
+        return True                        # browsers always send Host: not a web page
+    parsed = _host_port(host, "http")
+    if parsed is None:
+        return False
+    name = parsed[0]
+    if "." not in name or name.endswith(LOCAL_SUFFIXES) or name in EXTRA_HOSTS:
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
+class LocalHostOnly:
+    """Plain ASGI middleware (the live log stream passes through untouched)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            host = dict(scope["headers"]).get(b"host", b"").decode("latin-1")
+            if not _local_host(host):
+                logger.warning("Request refused: unknown host name %r", host)
+                response = Response("Unknown host name - open the dashboard by IP address, or "
+                                    "add the name to GIRA_ALLOWED_HOSTS.", status_code=421)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+# -------------------------------------------------------------------
 # Lifespan
 # -------------------------------------------------------------------
 @asynccontextmanager
@@ -330,7 +370,8 @@ async def lifespan(app: FastAPI):
     spawn(stream_watchdog())
     logger.info("Gira G1 bridge %s running.", VERSION)
     yield
-    if active_session is not None:      # never leave a panel ringing without a supervisor
+    # never leave a panel ringing, or a session opened on a panel, without a supervisor
+    if active_session is not None or panel_calls:
         logger.info("Shutting down during a call - hanging up.")
         await _hangup_all(list(baresip_clients.values()))
     for task in list(_bg_tasks):
@@ -391,21 +432,25 @@ async def _apply_protect_config():
         ring_listener.start()
 
 
+def _gain_db() -> float:
+    try:
+        return float(cached_config.get("TALKBACK_GAIN_DB", "0"))
+    except ValueError:
+        return 0.0
+
+
 async def _talkback_start(instance: str):
     if cached_config.get("TALKBACK_ENABLED") != "true":
         return
-    try:
-        gain = float(cached_config.get("TALKBACK_GAIN_DB", "0"))
-    except ValueError:
-        gain = 0.0
     # GIRA_TALKBACK_INPUT: FFmpeg input override, only for integration tests without ALSA
     test_input = os.getenv("GIRA_TALKBACK_INPUT", "").split() or None
     await talkback.start(instance, protect_client, cached_config.get("PROTECT_CAMERA_ID", ""),
-                         gain, input_args=test_input)
+                         _gain_db(), input_args=test_input)
 
 
 app = FastAPI(title="UniFi to Gira G1 Bridge", version=VERSION, lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(LocalHostOnly)
 
 
 # -------------------------------------------------------------------
@@ -526,16 +571,6 @@ def _supervisor_states_sync() -> dict[str, str]:
             for p in proxy.supervisor.getAllProcessInfo()}
 
 
-def parse_supervisor_status(output: str) -> dict[str, str]:
-    """Parse `supervisorctl status` text (fallback path)."""
-    result = {}
-    for line in output.splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
-            result[parts[0]] = _SUPERVISOR_STATE_MAP.get(parts[1], "unknown")
-    return result
-
-
 async def _supervisorctl(*args: str, timeout: float = 15.0) -> tuple[int, str]:
     proc = await asyncio.create_subprocess_exec(
         "supervisorctl", "-c", SUPERVISOR_CONF, *args,
@@ -560,13 +595,8 @@ async def fetch_all_statuses() -> dict[str, str]:
     try:
         statuses = await asyncio.to_thread(_supervisor_states_sync)
     except Exception as e:
-        logger.debug("XML-RPC status failed (%s), falling back to supervisorctl", e)
-        try:
-            _, out = await _supervisorctl("status", timeout=5.0)
-            statuses = parse_supervisor_status(out)
-        except Exception as e2:
-            logger.error("supervisor status failed: %s", e2)
-            return {}                        # not cached: ask again next time
+        logger.error("supervisor status failed: %s", e)
+        return {}                            # not cached: ask again next time
     if gen == _status_gen:                   # no restart invalidated it meanwhile
         _status_cache = (time.monotonic(), statuses)
     return statuses
@@ -682,19 +712,22 @@ def _read_tail(path: str, lines: int) -> str:
 
 
 def read_service_log(service_name: str, lines: int = 200,
-                     after_cursor: str | None = None) -> tuple[str, str | None]:
-    """Return (text, cursor). Cursor = '<inode>:<offset>'. If the file was
-    rotated or truncated since the cursor, the tail is returned again."""
+                     after_cursor: str | None = None) -> tuple[str, str | None, bool]:
+    """Return (text, cursor, reset). Cursor = '<inode>:<offset>'. reset = the text is
+    not a continuation of the cursor (none given, or the file was rotated, emptied or
+    is missing): it is the tail again and replaces what the page shows."""
     path = os.path.join(LOG_DIR, f"{service_name}.log")
     try:
         st = os.stat(path)
     except FileNotFoundError:
-        return ("" if after_cursor else "No logs available.", None)
+        return ("" if after_cursor else "No logs available.", None, True)
     cursor = f"{st.st_ino}:{st.st_size}"
+    reset = True
     try:
         if after_cursor:
             ino, _, off = after_cursor.partition(":")
             if ino == str(st.st_ino) and off.isdigit() and int(off) <= st.st_size:
+                reset = False
                 with open(path, "rb") as f:
                     f.seek(int(off))
                     data = f.read(LOG_TAIL_BYTES)
@@ -704,28 +737,11 @@ def read_service_log(service_name: str, lines: int = 200,
                     data = data[:data.rindex(b"\n") + 1]
                 cursor = f"{st.st_ino}:{int(off) + len(data)}"
                 text = data.decode("utf-8", "replace").rstrip("\n")
-                return strip_ansi(text), cursor
+                return strip_ansi(text), cursor, reset
         text = strip_ansi(_read_tail(path, lines))
-        return (text or ("" if after_cursor else "No logs available.")), cursor
+        return (text or ("" if after_cursor else "No logs available.")), cursor, reset
     except OSError as e:
-        return f"Error reading log: {e}", None
-
-
-async def fetch_service_logs(service_name: str, lines: int = 200,
-                             after_cursor: str | None = None) -> tuple[str, str | None]:
-    return await asyncio.to_thread(read_service_log, service_name, lines, after_cursor)
-
-
-def _cursor_fits(service_name: str, cursor: str | None) -> bool:
-    """The cursor still points into the same, not shrunk log file."""
-    if not cursor:
-        return False
-    ino, _, off = cursor.partition(":")
-    try:
-        st = os.stat(os.path.join(LOG_DIR, f"{service_name}.log"))
-    except OSError:
-        return False
-    return ino == str(st.st_ino) and off.isdigit() and int(off) <= st.st_size
+        return f"Error reading log: {e}", None, reset
 
 
 async def _fetch_all_logs_and_status(cursors: dict[str, str] | None = None):
@@ -734,13 +750,13 @@ async def _fetch_all_logs_and_status(cursors: dict[str, str] | None = None):
     its text replaces what the page shows instead of being appended."""
     cur = cursors or {}
     pairs = list(zip(LOG_SERVICES, LOG_KEYS, strict=True))
-    reset = [k for s, k in pairs if not await asyncio.to_thread(_cursor_fits, s, cur.get(k))]
-    log_pairs = await asyncio.gather(
-        *(fetch_service_logs(s, after_cursor=cur.get(k)) for s, k in pairs)
+    results = await asyncio.gather(
+        *(asyncio.to_thread(read_service_log, s, after_cursor=cur.get(k)) for s, k in pairs)
     )
     statuses = await fetch_all_statuses()
-    logs = {k: pair[0] for k, pair in zip(LOG_KEYS, log_pairs, strict=True)}
-    new_cursors = {k: pair[1] for k, pair in zip(LOG_KEYS, log_pairs, strict=True) if pair[1]}
+    logs = {k: r[0] for k, r in zip(LOG_KEYS, results, strict=True)}
+    new_cursors = {k: r[1] for k, r in zip(LOG_KEYS, results, strict=True) if r[1]}
+    reset = [k for k, r in zip(LOG_KEYS, results, strict=True) if r[2]]
     status = {k: statuses.get(s, "unknown") for s, k in pairs}
     return logs, status, new_cursors, reset
 
@@ -969,15 +985,15 @@ async def grab_preview() -> bytes | None:
     else touches the camera device while Baresip streams from it.
     """
     global _preview_proc
-    cached = _preview_cache["data"]
     if _camera_busy():
-        return cached                      # the camera device is busy: no new grab
+        return None       # no grab during a call - and no old frame passed off as live
+    cached = _preview_cache["data"]
     if cached and time.monotonic() - _preview_cache["t"] < PREVIEW_MAX_AGE:
         return cached
     async with _preview_lock:
         cached = _preview_cache["data"]
         if _camera_busy():                 # a call may have started while we waited
-            return cached
+            return None
         if cached and time.monotonic() - _preview_cache["t"] < PREVIEW_MAX_AGE:
             return cached
         try:
@@ -991,7 +1007,7 @@ async def grab_preview() -> bytes | None:
         try:
             if _camera_busy():             # a call started while FFmpeg was launched
                 await stop_preview_grab()
-                return cached
+                return None
             out, err = await asyncio.wait_for(proc.communicate(), timeout=4)
         except TimeoutError:
             await stop_preview_grab()
@@ -1301,11 +1317,7 @@ async def test_talkback():
         return _redirect("A call is running")
     if not (protect_client and cached_config.get("PROTECT_CAMERA_ID")):
         return _redirect("Validation Failed: set up the Protect API and camera first")
-    try:
-        gain = float(cached_config.get("TALKBACK_GAIN_DB", "0"))
-    except ValueError:
-        gain = 0.0
-    ok = await talkback.test_tone(protect_client, cached_config["PROTECT_CAMERA_ID"], gain)
+    ok = await talkback.test_tone(protect_client, cached_config["PROTECT_CAMERA_ID"], _gain_db())
     if ok:
         return _redirect("Test tone sent to the door speaker")
     return _redirect(f"Validation Failed: talkback - {talkback.last_error}")
@@ -1314,9 +1326,9 @@ async def test_talkback():
 @app.post("/test-ring", dependencies=[Depends(require_same_origin)])
 async def test_ring():
     if call_in_progress():
-        return RedirectResponse(url="/?msg=A+call+is+already+running", status_code=303)
+        return _redirect("A call is already running")
     spawn(trigger_sip_calls())
-    return RedirectResponse(url="/?msg=Test+ring+started", status_code=303)
+    return _redirect("Test ring started")
 
 
 @app.post("/hangup", dependencies=[Depends(require_same_origin)])
@@ -1326,11 +1338,11 @@ async def hangup():
     if stuck:
         spawn(async_restart_services([f"baresip_{name}" for name in stuck]))
         return _redirect(f"Validation Failed: baresip {' '.join(stuck)} did not answer - restarting it")
-    return RedirectResponse(url="/?msg=Hung+up", status_code=303)
+    return _redirect("Hung up")
 
 
 @app.post("/restart-system", dependencies=[Depends(require_same_origin)])
 async def restart_system(background_tasks: BackgroundTasks):
     background_tasks.add_task(async_restart_services,
                               ["ffmpeg_loopback", "baresip_g1", "baresip_g2", "bridge"])
-    return RedirectResponse(url="/?msg=Services+restarting", status_code=303)
+    return _redirect("Services restarting")

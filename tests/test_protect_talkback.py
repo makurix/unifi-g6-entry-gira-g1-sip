@@ -66,6 +66,15 @@ class TestProtectClient:
         await c.close()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("link", ["http://10.0.0.9/x", "file:///data/config.env",
+                                      "rtsp://10.0.0.1:7447/a -f lavfi", 42])
+    async def test_rtsp_link_must_be_a_camera_stream(self, link):
+        c = mock_protect(lambda r: httpx.Response(200, json={"low": link}))
+        with pytest.raises(ProtectError, match="unexpected"):
+            await c.get_rtsp_url(CAM)
+        await c.close()
+
+    @pytest.mark.asyncio
     async def test_rtsp_created_when_missing(self):
         calls = []
 

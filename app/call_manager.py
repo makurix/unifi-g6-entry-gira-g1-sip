@@ -56,7 +56,6 @@ class RingResult:
     answered_by: str | None = None
     duration_sec: float = 0.0
     setup_ms: int = 0                  # start -> dial sent
-    states: dict = field(default_factory=dict)
     unresponsive: list = field(default_factory=list)   # instances whose baresip did not answer
     rings: int = 1                     # 1 + number of times the visitor rang again
 
@@ -286,7 +285,7 @@ class RingSession:
         duration = time.monotonic() - (answered_at or started)
         return RingResult(outcome=outcome, answered_by=answered,
                           duration_sec=round(duration, 1), setup_ms=setup_ms,
-                          states=dict(states), unresponsive=sorted(self.unresponsive),
+                          unresponsive=sorted(self.unresponsive),
                           rings=self.rings)
 
     async def _dial_one(self, panel: Panel) -> bool:

@@ -79,7 +79,6 @@ class Talkback:
                     raise
                 logger.info("Talkback busy on camera, retrying in 1 s")
                 await asyncio.sleep(1.0)
-        raise TalkbackBusy("busy")
 
     async def start(self, instance: str, client: ProtectClient | None, camera_id: str,
                     gain_db: float = 0.0, input_args: list[str] | None = None) -> bool:

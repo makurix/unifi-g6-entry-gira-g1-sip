@@ -107,6 +107,7 @@ select.form-input option { background: #1c1c1e; color: var(--text); }
 .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
 .form-row .form-group { margin-bottom: 0; }
 .input-suffix { position: relative; }
+.input-suffix .form-input { padding-right: 48px; }   /* keeps the number arrows left of the unit */
 .input-suffix span { position: absolute; right: 14px; top: 50%; transform: translateY(-50%); font-size: 13px; color: var(--text-tertiary); pointer-events: none; }
 .range-row { display: flex; align-items: center; gap: 14px; }
 .range-row input[type=range] { flex: 1; accent-color: var(--accent); }
@@ -362,6 +363,7 @@ select.form-input option { background: #1c1c1e; color: var(--text); }
     const STATE_TXT = { active: 'Running', activating: 'Starting', failed: 'Failed', inactive: 'Stopped', unknown: 'Unknown' };
     const PILL_TXT = { online: 'Online', degraded: 'Degraded', offline: 'Offline' };
     const PANEL2 = {{ 'true' if panel2_configured else 'false' }};
+    const NO_PICTURE = $('preview-empty').textContent;
     let failCount = 0, pollTimer = null, previewOn = false;
 
     function setComp(key, svc, ctrl, configured = true) {
@@ -474,7 +476,9 @@ select.form-input option { background: #1c1c1e; color: var(--text); }
             setComp('g2', d.baresip_g2, d.ctrl_g2, d.panel2_configured ?? PANEL2);
             busy = setCall(d);
             setProtect(d);
-            previewOn = !!d.preview;
+            // during a call the server grabs no picture: say so instead of showing an old one
+            $('preview-empty').textContent = busy ? 'Preview paused during the call.' : NO_PICTURE;
+            previewOn = !!d.preview && !busy;
             if (!previewOn) showPreview(false);
         } catch (e) {
             if (++failCount >= 3) {

@@ -112,8 +112,6 @@ class BaresipClient:
         # +1 per (re)connect: calls seen on an older connection may be gone
         # (baresip restarted) without a CALL_CLOSED ever arriving
         self.generation = 0
-        # +1 per lost established connection (same events as on_disconnect)
-        self.disconnects = 0
 
     @property
     def connected(self) -> bool:
@@ -273,13 +271,11 @@ class BaresipClient:
             if not fut.done():
                 fut.set_exception(ConnectionError(f"{self.name}: connection lost"))
         self._pending.clear()
-        if was_connected:               # _writer is reset above -> fires once per connection
-            self.disconnects += 1
-            if self.on_disconnect:
-                try:
-                    self.on_disconnect(self.name)
-                except Exception:
-                    logger.exception("%s: disconnect callback failed", self.name)
+        if was_connected and self.on_disconnect:    # _writer is reset above -> once per connection
+            try:
+                self.on_disconnect(self.name)
+            except Exception:
+                logger.exception("%s: disconnect callback failed", self.name)
 
     async def _dispatch(self, raw: bytes) -> None:
         """Handle one message. on_event is awaited inline (keeps the event order),

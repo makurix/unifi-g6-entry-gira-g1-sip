@@ -403,10 +403,10 @@ async def test_on_disconnect_once_per_lost_connection(monkeypatch):
     calls = []
     srv = FakeBaresip()
     client = await connected_client(srv, on_disconnect=calls.append)
-    assert calls == [] and client.disconnects == 0
+    assert calls == []
     await srv.drop_clients()
     assert await _wait(lambda: client.generation == 2 and client.connected)
-    assert calls == ["g1"] and client.disconnects == 1
+    assert calls == ["g1"]
     await client.stop()
     await srv.stop()
 
@@ -423,14 +423,17 @@ async def test_on_disconnect_not_called_for_failed_connects(monkeypatch):
     client.start()
     await asyncio.sleep(0.1)            # several failed attempts
     await client.stop()
-    assert calls == [] and client.disconnects == 0
+    assert calls == []
 
 
 @pytest.mark.asyncio
 async def test_on_disconnect_errors_are_swallowed(monkeypatch, caplog):
     monkeypatch.setattr(baresip_ctrl, "RECONNECT_MIN_SEC", 0.01)
 
+    calls = []
+
     def boom(name):
+        calls.append(name)
         raise RuntimeError("callback broken")
     srv = FakeBaresip()
     client = await connected_client(srv, on_disconnect=boom)
@@ -438,5 +441,5 @@ async def test_on_disconnect_errors_are_swallowed(monkeypatch, caplog):
     assert await _wait(lambda: client.generation == 2 and client.connected)
     await client.stop()                 # fires the callback again: must not raise
     await srv.stop()
-    assert client.disconnects == 2
+    assert len(calls) == 2
     assert any("disconnect callback failed" in r.getMessage() for r in caplog.records)

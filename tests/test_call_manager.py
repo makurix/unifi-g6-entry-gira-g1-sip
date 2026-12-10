@@ -124,10 +124,9 @@ async def test_second_local_failure_is_not_retried():
         ("g1", ev("CALL_CLOSED", param="Unknown error -16")),
         ("g1", ev("CALL_CLOSED", param="Unknown error -16")),
     ], delay=0.4))
-    r = await s.run()
+    await s.run()
     await feeder
     assert c1.commands.count(("dialdir", "sip:p1@10.0.0.1 audio=sendrecv video=sendonly")) == 2
-    assert r.states["g1"] == "closed"
 
 
 @pytest.mark.asyncio

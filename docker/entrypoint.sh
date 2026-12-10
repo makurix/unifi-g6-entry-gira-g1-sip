@@ -2,14 +2,13 @@
 # Runs as root: prepares /data and device permissions, then starts supervisord,
 # which runs ffmpeg, baresip and the web app as the unprivileged user "bridge".
 set -e
-mkdir -p /data/logs /data/baresip/g1 /data/baresip/g2 /run/gira /run/supervisor
+mkdir -p /data/baresip/g1 /data/baresip/g2 /run/gira/logs /run/supervisor
 
 if [ ! -f /data/config.env ]; then
     cp /app/config.env.example /data/config.env
     echo "Created /data/config.env - configure the bridge in the web dashboard (port ${WEB_PORT})."
 fi
 chmod 600 /data/config.env
-rm -f /data/logs/webhook_bridge.log*      # log of the web app before it was renamed to "bridge"
 
 # Give "bridge" the groups that own the passed-through devices (GIDs come from the host)
 for dev in /dev/video98 /dev/video99 /dev/snd/*; do
